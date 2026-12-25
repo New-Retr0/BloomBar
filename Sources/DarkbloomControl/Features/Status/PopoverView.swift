@@ -150,9 +150,10 @@ struct PopoverView: View {
                     Text("Open BloomBar").frame(maxWidth: .infinity)
                 }.bloomButton(primary: snapshot.running || health.kind == .setupRequired || health.kind == .unreachable)
             }.controlSize(.large).glassGroup()
-            Text(snapshot.inferenceActive && !model.isBusy && model.confirmation == nil
-                 ? "Stop unlocks when requests finish." : "GPU usage includes all apps on this Mac.")
+            Text("GPU usage includes all apps on this Mac.")
                 .font(.caption).foregroundStyle(.secondary).lineLimit(1).frame(height: 15)
+                .opacity(snapshot.inferenceActive ? 0 : 1)
+                .accessibilityHidden(snapshot.inferenceActive)
         }
     }
 }
