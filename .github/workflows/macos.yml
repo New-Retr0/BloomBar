@@ -1,0 +1,44 @@
+name: macOS
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/images/**'
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare sample configuration
+        run: cp config/provider.example.toml config/provider.toml
+      - name: Build the standalone Apple silicon app
+        run: |
+          test "$(uname -m)" = arm64
+          ./build-menu-bar.sh --distribution
+      - name: Run Swift tests and controller checks
+        env:
+          DBLOOM_SKIP_GUI: "1"
+        run: ./scripts/test-contracts.sh
+      - name: Check startup with a simulated provider
+        run: ./scripts/test-memory-start.sh
+      - name: Check release performance
+        run: ./scripts/test-performance.sh
+      - name: Mount and validate a temporary distribution DMG
+        run: ./scripts/verify-dmg.zsh --smoke
+      - name: Check light and dark layouts with simulated data
+        timeout-minutes: 6
+        run: ./scripts/test-visual.zsh
+      - name: Check optional updater with a sample public key
+        if: github.event_name == 'workflow_dispatch'
+        run: ./scripts/test-sparkle.zsh

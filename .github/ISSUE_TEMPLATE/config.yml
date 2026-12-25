@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security issue privately
+    url: https://github.com/New-Retr0/BloomBar/security/advisories/new
+    about: Use a private advisory for potential vulnerabilities.

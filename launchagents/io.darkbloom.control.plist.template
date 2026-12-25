@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<!-- The local controller never needs the interactive SSH agent. -->
+		<key>SSH_AUTH_SOCK</key>
+		<string></string>
+		<key>SSH_AGENT_PID</key>
+		<string></string>
+	</dict>
+	<key>Label</key>
+	<string>io.darkbloom.control</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>__ROOT__/app/BloomBar for Darkbloom.app/Contents/MacOS/BloomBar</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>StandardOutPath</key>
+	<string>__HOME__/Library/Logs/Darkbloom/menu-bar.log</string>
+	<key>StandardErrorPath</key>
+	<string>__HOME__/Library/Logs/Darkbloom/menu-bar.log</string>
+	<key>Umask</key>
+	<integer>63</integer>
+</dict>
+</plist>
