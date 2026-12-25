@@ -1,0 +1,4 @@
+{"prices":[
+ {"model":"gemma-4-26b-qat-4bit","input_price":100000,"output_price":220000,"input_usd":"$0.1000","output_usd":"$0.2200"},
+ {"model":"micro-only-model","input_price":100000,"output_price":220000}
+],"fallback_output_usd":"$0.50"}

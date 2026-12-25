@@ -1,0 +1,31 @@
+config_version = 2
+
+# Manual, single-model GPT-OSS 20B session. This replaces another model only
+# after a passing cold-admission check; it is never combined with Gemma or Qwen
+# on this 64 GB Mac.
+
+[provider]
+name = "bloombar-mac"
+memory_reserve_gb = 2
+auto_update = true
+auto_restart = true
+update_jitter_seconds = 300
+
+[backend]
+port = 8100
+enabled_models = ["gpt-oss-20b"]
+idle_timeout_mins = 0
+max_model_slots = 1
+engine_v2_max_concurrent = 4
+engine_v2_kv_backend = "contiguous"
+startup_preload = true
+preload_models = ["gpt-oss-20b"]
+startup_preload_timeout_secs = 300
+startup_selftest = true
+startup_selftest_fail_closed = false
+mtp = false
+
+[coordinator]
+url = "wss://api.darkbloom.dev/ws/provider"
+heartbeat_interval_secs = 5
+private_only = false

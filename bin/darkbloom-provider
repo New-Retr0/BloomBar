@@ -1,0 +1,2133 @@
+#!/bin/zsh
+
+# Manual controller for the Darkbloom provider and its watchdog.
+# This command owns the launchd bootstrap/bootout lifecycle used by the menu-bar app.
+# Weekly availability windows are the vendor's own `[schedule]` section of provider.toml: `set-schedule` writes it,
+# the provider enforces it (outside a window it drains, disconnects and unloads its models), and it applies on the
+# next provider start. Nothing here starts or stops the provider on a timer.
+
+set -u
+
+# Nothing here is tied to one user or checkout: the home folder comes from the
+# environment and the control workspace is wherever this script lives.
+SCRIPT_PATH="${0:A}"
+CONTROL_ROOT="${DARKBLOOM_CONTROL_ROOT:-${SCRIPT_PATH:h:h}}"
+USER_HOME="${DARKBLOOM_HOME:-${HOME}}"
+UID_VALUE=$(/usr/bin/id -u)
+DOMAIN="gui/${UID_VALUE}"
+PROVIDER_LABEL="io.darkbloom.provider"
+# Overridable so the tests can stand in a fake launchd; the real one otherwise.
+LAUNCHCTL="${DARKBLOOM_LAUNCHCTL:-/bin/launchctl}"
+# How long a start waits for the provider process to appear (launchd can hold a respawn back 10 s).
+START_WAIT_SECS="${DARKBLOOM_START_WAIT_SECS:-30}"
+# How long to give the provider to bring up its own watchdog, and a stop to finish unloading.
+WATCHDOG_WAIT_SECS="${DARKBLOOM_WATCHDOG_WAIT_SECS:-10}"
+UNLOAD_WAIT_SECS="${DARKBLOOM_UNLOAD_WAIT_SECS:-45}"
+WATCHDOG_LABEL="io.darkbloom.watchdog"
+PROVIDER_PLIST="${USER_HOME}/Library/LaunchAgents/io.darkbloom.provider.plist"
+WATCHDOG_PLIST="${USER_HOME}/Library/LaunchAgents/io.darkbloom.watchdog.plist"
+STATE_FILE="${USER_HOME}/.darkbloom/daemon-state.json"
+CONFIG_FILE="${DARKBLOOM_CONFIG:-${CONTROL_ROOT}/config/provider.toml}"
+LOG_FILE="${USER_HOME}/.darkbloom/provider.log"
+# The signed vendor binary may live in ~/.darkbloom, ~/Applications or /Applications.
+# DARKBLOOM_BIN overrides; otherwise the first installed candidate wins. The search lives
+# here (not only in the menu-bar app) so `serve` under launchd and the CLI agree with it.
+if [[ -z "${DARKBLOOM_BIN:-}" ]]; then
+	for candidate in \
+		"${USER_HOME}/.darkbloom/Darkbloom.app/Contents/MacOS/darkbloom" \
+		"${USER_HOME}/Applications/Darkbloom.app/Contents/MacOS/darkbloom" \
+		"/Applications/Darkbloom.app/Contents/MacOS/darkbloom"; do
+		if [[ -x "${candidate}" ]]; then DARKBLOOM_BIN="${candidate}"; break; fi
+	done
+	DARKBLOOM_BIN="${DARKBLOOM_BIN:-${USER_HOME}/.darkbloom/Darkbloom.app/Contents/MacOS/darkbloom}"
+fi
+PROFILE_DIR="${CONTROL_ROOT}/profiles"
+NETWORK_PRICING_URL="https://api.darkbloom.dev/v1/pricing"
+NETWORK_STATS_URL="https://api.darkbloom.dev/v1/stats"
+ENROLL_COORDINATOR_URL="https://api.darkbloom.dev"
+
+usage() {
+	/usr/bin/printf '%s\n' \
+		"Usage: darkbloom-provider {serve|start|stop|restart|toggle|switch <gemma|qwen|oss>|parallel <gemma|qwen|oss>|replace-secondary <gemma|qwen|oss>|admission <gemma|qwen|oss> [--json]|status [--json]|diagnose [--json]|network [--json]|catalog [--json]|models [--json]|download <model-id>|refresh-attestation [--json]|drain [seconds] [--json]|tune <model-id> [--json]|schedule [--json]|set-schedule {--clear|--off|--on|--window days@HH:MM-HH:MM ...}|update-check [--json]|update-install}"
+}
+
+job_loaded() {
+	"${LAUNCHCTL}" print "${DOMAIN}/$1" >/dev/null 2>&1
+}
+
+job_running() {
+	"${LAUNCHCTL}" print "${DOMAIN}/$1" 2>/dev/null | /usr/bin/grep -q 'state = running'
+}
+
+job_pid() {
+	"${LAUNCHCTL}" print "${DOMAIN}/$1" 2>/dev/null \
+		| /usr/bin/awk '/^[[:space:]]*pid = [0-9]+$/ { print $3; exit }'
+}
+
+bootstrap_if_needed() {
+	local label="$1"
+	local plist="$2"
+	if ! job_loaded "${label}"; then
+		"${LAUNCHCTL}" bootstrap "${DOMAIN}" "${plist}" || return 1
+	fi
+}
+
+wait_for_unload() {
+	local label="$1"
+	local attempt=0
+	while (( attempt < UNLOAD_WAIT_SECS * 10 )); do
+		if ! job_loaded "${label}"; then
+			return 0
+		fi
+		/bin/sleep 0.1
+		(( attempt += 1 ))
+	done
+	return 1
+}
+
+# Judged by whether the job ends up gone. `bootout` can return an error ("operation now in progress") while a provider is
+# still releasing its model, which is a slow stop and not a failed one.
+unload_if_loaded() {
+	local label="$1"
+	local plist="$2"
+	if ! job_loaded "${label}"; then
+		return 0
+	fi
+	local bootout_error=""
+	bootout_error=$("${LAUNCHCTL}" bootout "${DOMAIN}" "${plist}" 2>&1)
+	if ! wait_for_unload "${label}"; then
+		/usr/bin/printf 'Could not unload %s. %s\n' "${label}" "${bootout_error}" >&2
+		return 1
+	fi
+}
+
+# BloomBar owns this opt-in setting, not the signed vendor application.
+# launchd does not inherit the doctor's environment. Reconcile on a cold
+# start, including after a vendor upgrade regenerates the service plist.
+cap_file="${CONTROL_ROOT}/config/memory-cap"
+cap_fraction=0.90
+if [[ -f "$cap_file" ]]; then
+    cap_fraction=$(<"$cap_file")
+    case "$cap_fraction" in
+        0.90|0.95) export DARKBLOOM_MEM_CAP_FRACTION="$cap_fraction" ;;
+        *) cap_fraction=0.90; export DARKBLOOM_MEM_CAP_FRACTION="$cap_fraction" ;;
+    esac
+fi
+
+sync_memory_cap() {
+    [[ -f "$cap_file" ]] || return 0
+    local plist="$PROVIDER_PLIST" key="EnvironmentVariables.DARKBLOOM_MEM_CAP_FRACTION"
+    [[ -f "$plist" && ! -L "$plist" && -O "$plist" ]] || return 1
+    [[ "$(/usr/bin/plutil -extract Label raw "$plist")" == "$PROVIDER_LABEL" ]] || return 1
+    [[ "$(/usr/bin/plutil -extract ProgramArguments.0 raw "$plist")" == "$DARKBLOOM_BIN" ]] || return 1
+    if [[ "$(/usr/bin/plutil -extract "$key" raw "$plist" 2>/dev/null)" != "$cap_fraction" ]]; then
+        local temp
+        temp=$(/usr/bin/mktemp "${plist}.XXXXXX") || return 1
+        /bin/cp -p "$plist" "$temp" || return 1
+        if ! /usr/bin/plutil -extract EnvironmentVariables xml1 -o - "$temp" >/dev/null 2>&1; then
+            /usr/bin/plutil -insert EnvironmentVariables -dictionary "$temp" || return 1
+        fi
+        /usr/bin/plutil -replace "$key" -string "$cap_fraction" "$temp" || return 1
+        /usr/bin/plutil -lint "$temp" >/dev/null || return 1
+        [[ "$(/usr/bin/plutil -extract "$key" raw "$temp")" == "$cap_fraction" ]] || return 1
+        /bin/mv "$temp" "$plist" || return 1
+    fi
+    if job_loaded "$PROVIDER_LABEL"; then
+        job_running "$PROVIDER_LABEL" && return 1
+        unload_if_loaded "$PROVIDER_LABEL" "$plist" || return 1
+    fi
+}
+
+# The cold-start decision. Every cold start is admitted against the actual saved profile first, before launchd bootstrap, so an
+# unsafe plan cannot briefly appear online and then fail while loading its weights. Between scheduled windows nothing loads or
+# connects (the provider unloads on purpose and loads again when the next window opens, running its own check then), so a refusal
+# there would only leave the provider stopped all night for a memory figure that changes by the time it matters: skip it.
+admit_cold_start() {
+	if job_running "${PROVIDER_LABEL}"; then return 0; fi
+	if ! schedule_open_now; then
+		/usr/bin/printf '%s\n' "Between scheduled windows: skipping the cold-capacity check. The provider checks again when the next window opens." >&2
+		return 0
+	fi
+    local admission="" attempt=0
+    while true; do
+        admission=$(diagnose_provider --json "${CONFIG_FILE}") || {
+            echo "Readiness diagnostic failed. Provider left stopped." >&2
+            return 1
+        }
+        if /usr/bin/jq -e '.diagnostic.admission == "pass"' <<< "$admission" >/dev/null; then
+            return 0
+        fi
+        # Retry only an explicit memory shortfall from a manual Start.
+        if [[ "${1:-}" != "retry" || $attempt -ge 4 ]] || ! /usr/bin/jq -e '
+          .diagnostic.admission == "fail" and (.capacity_line // "" | contains("GB short for preload"))
+        ' <<< "$admission" >/dev/null; then
+            /usr/bin/jq -r '[.capacity_line, .recommendation] | map(select(. != null)) | join(" ") | if . == "" then "Cold-start capacity was not confirmed" else . end' <<< "$admission" >&2
+            return 1
+        fi
+        (( attempt += 1 ))
+        /bin/sleep 10 || return 1
+        job_running "$PROVIDER_LABEL" && return 0
+        schedule_open_now || return 1
+    done
+}
+
+# The vendor's own `stop`, `update` and shutdown leave its services *disabled*, and launchd refuses to bootstrap a disabled
+# service ("119: Service is disabled"). So enable first, as the vendor's `start` does. `kickstart` without -k: with -k it killed
+# the instance RunAtLoad had just spawned, and launchd then held the respawn back 10 s. A bootstrap that loses a race with the
+# provider's own (it brings its watchdog up itself) is fine as long as the job ends up loaded.
+start_job() {
+	local label="$1" plist="$2"
+	"${LAUNCHCTL}" enable "${DOMAIN}/${label}" >/dev/null 2>&1 || true
+	bootstrap_if_needed "${label}" "${plist}" || job_loaded "${label}" || return 1
+	job_running "${label}" || "${LAUNCHCTL}" kickstart "${DOMAIN}/${label}" >/dev/null 2>&1 || true
+}
+
+wait_for_job() {
+	local label="$1" attempts="${2:-30}"
+	while (( attempts > 0 )); do
+		job_running "${label}" && return 0
+		/bin/sleep 1
+		(( attempts -= 1 ))
+	done
+	job_running "${label}"
+}
+
+# Success means the provider process is running, not that every launchctl call along the way succeeded.
+start_provider() {
+	admit_cold_start "${1:-}" || return 1
+    if ! job_running "$PROVIDER_LABEL"; then
+        sync_memory_cap || { echo "Could not verify Darkbloom service memory settings." >&2; return 1; }
+    fi
+	local launch_error=""
+	launch_error=$(start_job "${PROVIDER_LABEL}" "${PROVIDER_PLIST}" 2>&1)
+	if ! wait_for_job "${PROVIDER_LABEL}" "${START_WAIT_SECS}"; then
+		/usr/bin/printf 'The provider did not start. %s\n' "${launch_error}" >&2
+		return 1
+	fi
+	# The watchdog only restarts a crashed provider; serving doesn't depend on it. The provider enables and starts it itself a few
+	# seconds after it starts, so give it that long first rather than race it, and only step in if it is still missing.
+	if ! wait_for_job "${WATCHDOG_LABEL}" "${WATCHDOG_WAIT_SECS}"; then
+		start_job "${WATCHDOG_LABEL}" "${WATCHDOG_PLIST}" >/dev/null 2>&1 \
+			|| /usr/bin/printf '%s\n' 'Note: the watchdog was not started here; the provider starts it itself.' >&2
+	fi
+	skip_login_start
+	return 0
+}
+
+# Both vendor services are RunAtLoad, so once enabled they start themselves at every login. The provider is started on purpose
+# (or by the schedule), not by a reboot: mark both disabled again now that they are up. `disable` only affects the next load, so
+# the running provider and watchdog are left alone; start_job enables them again the next time the provider is started here.
+skip_login_start() {
+	"${LAUNCHCTL}" disable "${DOMAIN}/${PROVIDER_LABEL}" >/dev/null 2>&1 || true
+	"${LAUNCHCTL}" disable "${DOMAIN}/${WATCHDOG_LABEL}" >/dev/null 2>&1 || true
+}
+
+profile_path_for_key() {
+	case "${1:-}" in
+	gemma)
+		/usr/bin/printf '%s\n' "${PROFILE_DIR}/gemma-session.toml"
+		;;
+	qwen)
+		/usr/bin/printf '%s\n' "${PROFILE_DIR}/qwen-session.toml"
+		;;
+	oss)
+		/usr/bin/printf '%s\n' "${PROFILE_DIR}/oss-session.toml"
+		;;
+	*)
+		return 1
+		;;
+	esac
+}
+
+model_id_for_key() {
+	case "${1:-}" in
+	gemma) /usr/bin/printf '%s\n' 'gemma-4-26b-qat-4bit' ;;
+	qwen) /usr/bin/printf '%s\n' 'qwen3.6-35b-a3b-vl-mtp-mxfp8' ;;
+	oss) /usr/bin/printf '%s\n' 'gpt-oss-20b' ;;
+	*) return 1 ;;
+	esac
+}
+
+serve_provider() {
+	local models_json=""
+	local -a models
+	local -a model_args
+	local idle_timeout=""
+	models_json=$(configured_models_json)
+	models=("${(@f)$(/usr/bin/printf '%s\n' "${models_json}" | /usr/bin/jq -r '.[]')}")
+	if (( ${#models[@]} == 0 )); then
+		/usr/bin/printf 'Provider launch requires at least one configured model\n' >&2
+		return 2
+	fi
+	model_args=()
+	local model=""
+	for model in "${models[@]}"; do
+		model_args+=(--model "${model}")
+	done
+	idle_timeout=$(configured_idle_timeout_mins)
+	if [[ ! "${idle_timeout}" =~ '^[0-9]+$' ]]; then
+		idle_timeout="0"
+	fi
+	exec "${DARKBLOOM_BIN}" start --foreground \
+		--coordinator-url "wss://api.darkbloom.dev/ws/provider" \
+		--config "${CONFIG_FILE}" \
+		"${model_args[@]}" \
+		--idle-timeout "${idle_timeout}"
+}
+
+render_parallel_profile() {
+	local source_config="$1"
+	local destination_config="$2"
+	local first_model="$3"
+	local second_model="$4"
+	/usr/bin/awk -v first="${first_model}" -v second="${second_model}" '
+		/^[[:space:]]*enabled_models[[:space:]]*=/ {
+			print "enabled_models = [\"" first "\", \"" second "\"]"
+			next
+		}
+		/^[[:space:]]*preload_models[[:space:]]*=/ {
+			print "preload_models = [\"" first "\", \"" second "\"]"
+			next
+		}
+		/^[[:space:]]*max_model_slots[[:space:]]*=/ {
+			print "max_model_slots = 2"
+			next
+		}
+		{ print }
+	' "${source_config}" > "${destination_config}"
+}
+
+wait_for_ready_state() {
+	local expected_warm_count="${1:-1}"
+	local max_attempts="${2:-120}"
+	local attempts=0
+	local seen_running="false"
+	local state=""
+	while (( attempts < max_attempts )); do
+		if job_running "${PROVIDER_LABEL}"; then
+			seen_running="true"
+		elif [[ "${seen_running}" == "true" ]] || (( attempts >= 30 )); then
+			# It was running and has gone (a crash), or it never started within 30 s: a real failure. Right after launchd is
+			# asked to start the job it takes a few seconds to spawn the process, so "not running yet" is NOT a failure; treating
+			# it as one made every tune roll back a perfectly good restart.
+			return 1
+		else
+			/bin/sleep 1
+			(( attempts += 1 ))
+			continue
+		fi
+		state=$(provider_state --json 2>/dev/null || /usr/bin/printf '{}')
+		if /usr/bin/printf '%s\n' "${state}" | /usr/bin/jq -e --argjson expected "${expected_warm_count}" '(.running == true and .state.fresh == true and .state.pid_matches == true and (((.warm_models // []) | length) >= $expected) and .ready_to_serve == true)' >/dev/null 2>&1; then
+			return 0
+		fi
+		/bin/sleep 1
+		(( attempts += 1 ))
+	done
+	return 1
+}
+
+# Starts the provider and waits (up to 5 minutes) until it reports ready; says why on stderr when it can't, instead of hiding it.
+start_and_wait_ready() {
+	local out=""
+	out=$(start_provider 2>&1) || {
+		/usr/bin/printf 'The provider was not started: %s\n' "$(/usr/bin/printf '%s' "${out}" | /usr/bin/tail -2 | /usr/bin/tr '\n' ' ')" >&2
+		return 1
+	}
+	wait_for_ready_state 1 300 || { /usr/bin/printf '%s\n' 'The provider started but did not report ready within 5 minutes' >&2; return 1; }
+}
+
+start_candidate_or_restore() {
+	local backup_config="$1"
+	local description="$2"
+	local expected_warm_count="${3:-1}"
+	if ! start_provider; then
+		/usr/bin/install -m 600 "${backup_config}" "${CONFIG_FILE}"
+		start_provider >/dev/null 2>&1 || true
+		/usr/bin/printf 'Could not start %s; the previous profile was restored\n' "${description}" >&2
+		return 1
+	fi
+	# A missing local model or late admission failure can occur after launchd
+	# accepts the job. Require a fresh PID-matched warm state before declaring
+	# the handoff successful.
+	if wait_for_ready_state "${expected_warm_count}"; then
+		return 0
+	fi
+	/usr/bin/install -m 600 "${backup_config}" "${CONFIG_FILE}"
+	if ! start_provider >/dev/null 2>&1 || ! wait_for_ready_state 1; then
+		/usr/bin/printf '%s\n' 'MODEL_SWITCH_ROLLBACK_FAILED: the prior profile was restored but did not become ready' >&2
+		return 1
+	fi
+	/usr/bin/printf 'MODEL_SWITCH_ROLLBACK: %s did not reach a fresh warm state; the previous profile was restored\n' "${description}" >&2
+	return 1
+}
+
+switch_model() {
+	local key="${1:-}"
+	local profile=""
+	local backup_config=""
+	local cold_admission=""
+	profile=$(profile_path_for_key "${key}") || {
+		/usr/bin/printf 'Choose gemma, qwen, or oss\n' >&2
+		return 2
+	}
+	if [[ ! -f "${profile}" || -L "${profile}" ]]; then
+		/usr/bin/printf 'Profile is unavailable: %s\n' "${profile}" >&2
+		return 1
+	fi
+	if [[ -r "${STATE_FILE}" ]] && /usr/bin/jq -e '.inference_active == true' "${STATE_FILE}" >/dev/null 2>&1; then
+		/usr/bin/printf 'A routed request is active; wait for it to finish before switching models\n' >&2
+		return 1
+	fi
+
+	# The target cannot be admitted honestly while another model is resident.
+	# Save the known-good profile, take a short maintenance window, then run the
+	# vendor's target-specific check cold. Any failure restores the prior profile
+	# and restarts it before returning to the menu controller.
+	backup_config=$(/usr/bin/mktemp "${USER_HOME}/.darkbloom/provider.toml.switch.XXXXXX") || return 1
+	if ! /bin/cp -p "${CONFIG_FILE}" "${backup_config}"; then
+		/bin/rm -f "${backup_config}"
+		return 1
+	fi
+	if ! stop_provider; then
+		/bin/rm -f "${backup_config}"
+		return 1
+	fi
+	if ! /usr/bin/install -m 600 "${profile}" "${CONFIG_FILE}"; then
+		/usr/bin/install -m 600 "${backup_config}" "${CONFIG_FILE}"
+		start_provider
+		/bin/rm -f "${backup_config}"
+		return 1
+	fi
+	cold_admission=$(diagnose_provider --json "${CONFIG_FILE}")
+	if /usr/bin/printf '%s\n' "${cold_admission}" | /usr/bin/jq -e '.diagnostic.admission == "pass"' >/dev/null 2>&1; then
+		/usr/bin/printf 'MODEL_SWITCH_SUCCESS: %s passed a cold capacity check; starting it now\n' "${key}"
+		if start_candidate_or_restore "${backup_config}" "${key}"; then
+			/bin/rm -f "${backup_config}"
+			return 0
+		fi
+		/bin/rm -f "${backup_config}"
+		return 1
+	fi
+
+	/usr/bin/install -m 600 "${backup_config}" "${CONFIG_FILE}"
+	/bin/rm -f "${backup_config}"
+	/usr/bin/printf '%s\n' "${cold_admission}" | /usr/bin/jq -r '.capacity_line // "Target-model capacity was not confirmed"' >&2
+	/usr/bin/printf 'MODEL_SWITCH_ROLLBACK: %s did not pass its cold capacity check; the previous model profile was restored and is restarting\n' "${key}" >&2
+	start_provider || return 1
+	return 1
+}
+
+add_parallel_model() {
+	local target_key="${1:-}"
+	local target_model=""
+	local configured_models=""
+	local current_model=""
+	local backup_config=""
+	local candidate_config=""
+	local cold_admission=""
+	target_model=$(model_id_for_key "${target_key}") || {
+		/usr/bin/printf 'Choose gemma, qwen, or oss\n' >&2
+		return 2
+	}
+	configured_models=$(configured_models_json)
+	current_model=$(/usr/bin/printf '%s\n' "${configured_models}" | /usr/bin/jq -r 'if length == 1 then .[0] else empty end')
+	if [[ -z "${current_model}" ]]; then
+		/usr/bin/printf 'Adding a parallel model requires exactly one active configured model\n' >&2
+		return 1
+	fi
+	if [[ "${current_model}" == "${target_model}" ]]; then
+		/usr/bin/printf '%s is already configured\n' "${target_model}" >&2
+		return 1
+	fi
+	if [[ -r "${STATE_FILE}" ]] && /usr/bin/jq -e '.inference_active == true' "${STATE_FILE}" >/dev/null 2>&1; then
+		/usr/bin/printf 'A routed request is active; wait for it to finish before adding a parallel model\n' >&2
+		return 1
+	fi
+	backup_config=$(/usr/bin/mktemp "${USER_HOME}/.darkbloom/provider.toml.parallel.XXXXXX") || return 1
+	candidate_config=$(/usr/bin/mktemp "${USER_HOME}/.darkbloom/provider.toml.parallel.XXXXXX") || {
+		/bin/rm -f "${backup_config}"
+		return 1
+	}
+	if ! /bin/cp -p "${CONFIG_FILE}" "${backup_config}" || ! render_parallel_profile "${backup_config}" "${candidate_config}" "${current_model}" "${target_model}"; then
+		/bin/rm -f "${backup_config}" "${candidate_config}"
+		return 1
+	fi
+	if ! stop_provider; then
+		/bin/rm -f "${backup_config}" "${candidate_config}"
+		return 1
+	fi
+	if ! /usr/bin/install -m 600 "${candidate_config}" "${CONFIG_FILE}"; then
+		/usr/bin/install -m 600 "${backup_config}" "${CONFIG_FILE}"
+		start_provider >/dev/null 2>&1 || true
+		/bin/rm -f "${backup_config}" "${candidate_config}"
+		return 1
+	fi
+	cold_admission=$(diagnose_provider --json "${CONFIG_FILE}")
+	if /usr/bin/printf '%s\n' "${cold_admission}" | /usr/bin/jq -e '.diagnostic.admission == "pass"' >/dev/null 2>&1; then
+		/usr/bin/printf 'MODEL_PARALLEL_SUCCESS: %s + %s passed a cold combined-capacity check; starting both now\n' "${current_model}" "${target_model}"
+		if start_candidate_or_restore "${backup_config}" "${current_model} + ${target_model}" 2; then
+			/bin/rm -f "${backup_config}" "${candidate_config}"
+			return 0
+		fi
+		/bin/rm -f "${backup_config}" "${candidate_config}"
+		return 1
+	fi
+	/usr/bin/install -m 600 "${backup_config}" "${CONFIG_FILE}"
+	/bin/rm -f "${backup_config}" "${candidate_config}"
+	/usr/bin/printf '%s\n' "${cold_admission}" | /usr/bin/jq -r '.capacity_line // "Combined-model capacity was not confirmed"' >&2
+	/usr/bin/printf 'MODEL_PARALLEL_ROLLBACK: the prior one-model profile was restored and is restarting\n' >&2
+	start_provider || return 1
+	return 1
+}
+
+replace_secondary_model() {
+	local target_key="${1:-}"
+	local target_model=""
+	local configured_models=""
+	local primary_model=""
+	local secondary_model=""
+	local backup_config=""
+	local candidate_config=""
+	local cold_admission=""
+	target_model=$(model_id_for_key "${target_key}") || {
+		/usr/bin/printf 'Choose gemma, qwen, or oss\n' >&2
+		return 2
+	}
+	configured_models=$(configured_models_json)
+	primary_model=$(/usr/bin/printf '%s\n' "${configured_models}" | /usr/bin/jq -r '.[0] // empty')
+	secondary_model=$(/usr/bin/printf '%s\n' "${configured_models}" | /usr/bin/jq -r '.[1] // empty')
+	if [[ -z "${primary_model}" || -z "${secondary_model}" ]] || /usr/bin/printf '%s\n' "${configured_models}" | /usr/bin/jq -e 'length != 2' >/dev/null 2>&1; then
+		/usr/bin/printf 'Replacing the second model requires exactly one primary and one secondary model\n' >&2
+		return 1
+	fi
+	if [[ "${target_model}" == "${primary_model}" ]]; then
+		/usr/bin/printf 'The primary model cannot also be the second model\n' >&2
+		return 1
+	fi
+	if [[ "${target_model}" == "${secondary_model}" ]]; then
+		/usr/bin/printf '%s is already the selected second model\n' "${target_model}" >&2
+		return 1
+	fi
+	if [[ -r "${STATE_FILE}" ]] && /usr/bin/jq -e '.inference_active == true' "${STATE_FILE}" >/dev/null 2>&1; then
+		/usr/bin/printf 'A routed request is active; wait for it to finish before replacing the second model\n' >&2
+		return 1
+	fi
+	backup_config=$(/usr/bin/mktemp "${USER_HOME}/.darkbloom/provider.toml.secondary.XXXXXX") || return 1
+	candidate_config=$(/usr/bin/mktemp "${USER_HOME}/.darkbloom/provider.toml.secondary.XXXXXX") || {
+		/bin/rm -f "${backup_config}"
+		return 1
+	}
+	if ! /bin/cp -p "${CONFIG_FILE}" "${backup_config}" || ! render_parallel_profile "${backup_config}" "${candidate_config}" "${primary_model}" "${target_model}"; then
+		/bin/rm -f "${backup_config}" "${candidate_config}"
+		return 1
+	fi
+	if ! stop_provider; then
+		/bin/rm -f "${backup_config}" "${candidate_config}"
+		return 1
+	fi
+	if ! /usr/bin/install -m 600 "${candidate_config}" "${CONFIG_FILE}"; then
+		/usr/bin/install -m 600 "${backup_config}" "${CONFIG_FILE}"
+		start_provider >/dev/null 2>&1 || true
+		/bin/rm -f "${backup_config}" "${candidate_config}"
+		return 1
+	fi
+	cold_admission=$(diagnose_provider --json "${CONFIG_FILE}")
+	if /usr/bin/printf '%s\n' "${cold_admission}" | /usr/bin/jq -e '.diagnostic.admission == "pass"' >/dev/null 2>&1; then
+		/usr/bin/printf 'MODEL_SECONDARY_REPLACE_SUCCESS: %s remains primary; %s is starting as the second model\n' "${primary_model}" "${target_model}"
+		if start_candidate_or_restore "${backup_config}" "${primary_model} + ${target_model}" 2; then
+			/bin/rm -f "${backup_config}" "${candidate_config}"
+			return 0
+		fi
+		/bin/rm -f "${backup_config}" "${candidate_config}"
+		return 1
+	fi
+	/usr/bin/install -m 600 "${backup_config}" "${CONFIG_FILE}"
+	/bin/rm -f "${backup_config}" "${candidate_config}"
+	/usr/bin/printf '%s\n' "${cold_admission}" | /usr/bin/jq -r '.capacity_line // "Second-model capacity was not confirmed"' >&2
+	/usr/bin/printf 'MODEL_SECONDARY_REPLACE_ROLLBACK: the prior primary + secondary selection was restored and is restarting\n' >&2
+	start_provider || return 1
+	return 1
+}
+
+admission_for_model() {
+	local key="${1:-}"
+	local output_mode="${2:-}"
+	local profile=""
+	local target_model=""
+	local warm_model=""
+	local baseline=""
+	local available_gb=""
+	local required_gb=""
+	profile=$(profile_path_for_key "${key}") || return 2
+	target_model=$(model_id_for_key "${key}") || return 2
+	warm_model=$(/usr/bin/jq -r '.warm_models[0] // empty' "${STATE_FILE}" 2>/dev/null || /usr/bin/printf '')
+	# The vendor doctor cannot give a target-model admission while another model
+	# is resident. This command is informational only in that case; `switch`
+	# performs the real target-specific check after the current model is stopped.
+	if [[ -n "${warm_model}" && "${warm_model}" != "${target_model}" ]]; then
+		baseline=$(diagnose_provider --json "${CONFIG_FILE}")
+		if [[ "${output_mode}" == "--json" ]]; then
+			/usr/bin/printf '%s\n' "${baseline}" | /usr/bin/jq -c \
+				--arg target_model "${target_model}" \
+				'.target_model = $target_model | .capacity_line = "Target capacity requires a brief cold maintenance check" | .recommendation = "Use Switch to stop the current model after its active request finishes; Darkbloom will test the target cold and automatically restore the prior model if it cannot start" | .diagnostic.admission = "maintenance_required" | .diagnostic.exit_code = 0'
+		else
+			/usr/bin/printf '%s\n' 'Target capacity requires a brief cold maintenance check'
+			/usr/bin/printf '%s\n' 'Use switch; it stops the current model, tests the target cold, and restores the prior model if needed'
+		fi
+		return 0
+	fi
+	diagnose_provider "${output_mode}" "${profile}"
+}
+
+catalog_snapshot() {
+	local mode="${1:-}"
+	local -a args=(models catalog --config "${CONFIG_FILE}" --coordinator "wss://api.darkbloom.dev/ws/provider" --json)
+	if ! [[ "${mode}" == "--json" || -z "${mode}" ]]; then
+		/usr/bin/printf 'catalog accepts only --json\n' >&2
+		return 2
+	fi
+	"${DARKBLOOM_BIN}" "${args[@]}"
+}
+
+local_models_snapshot() {
+	local mode="${1:-}"
+	local -a args=(models list --config "${CONFIG_FILE}" --json --all)
+	if ! [[ "${mode}" == "--json" || -z "${mode}" ]]; then
+		/usr/bin/printf 'models accepts only --json\n' >&2
+		return 2
+	fi
+	"${DARKBLOOM_BIN}" "${args[@]}"
+}
+
+is_catalog_model() {
+	local model_id="${1:-}"
+	local catalog=""
+	# The vendor CLI verifies the signed coordinator catalog. Only a model ID
+	# present and active in that response is accepted; there is no free-form
+	# shell path or registry lookup here.
+	catalog=$(catalog_snapshot --json 2>/dev/null) || return 1
+	/usr/bin/printf '%s\n' "${catalog}" | /usr/bin/jq -e --arg id "${model_id}" '
+		(if type == "array" then . else (.models // []) end)
+		| any(.[]; (.id == $id) and ((.active // true) == true))
+	' >/dev/null 2>&1
+}
+
+is_allowed_download_model() {
+	case "${1:-}" in
+		gemma-4-26b-qat-4bit|qwen3.6-35b-a3b-vl-mtp-mxfp8|gpt-oss-20b|mlx-community/Qwen2.5-0.5B-Instruct-4bit|facebook/opt-125m)
+			return 0
+		;;
+		*)
+			is_catalog_model "${1:-}"
+		;;
+	esac
+}
+
+download_model() {
+	local model_id="${1:-}"
+	if ! is_allowed_download_model "${model_id}"; then
+		/usr/bin/printf 'Model ID is not in the signed/known download allowlist\n' >&2
+		return 2
+	fi
+	"${DARKBLOOM_BIN}" models download --config "${CONFIG_FILE}" "${model_id}" --coordinator "wss://api.darkbloom.dev/ws/provider"
+}
+
+refresh_attestation() {
+	# Read-only. Darkbloom authorizes a Mac with Apple App Attest; its older MDM / Secure Enclave enrollment is historical
+	# and grants nothing, so this no longer runs `enroll` (which could touch MDM state) or `verify`. It re-reads the
+	# provider's live state, which already carries the coordinator's verdict.
+	local mode="${1:-}"
+	local status_json="{}"
+	local trust_status="unknown"
+	local trust_reason=""
+	local coordinator="unknown"
+	local app_attest="unknown"
+	local routing="not-eligible"
+	local ready="false"
+
+	if [[ "${mode}" != "--json" && -n "${mode}" ]]; then
+		/usr/bin/printf 'refresh-attestation accepts only --json\n' >&2
+		return 2
+	fi
+	status_json=$(provider_state --json 2>/dev/null || /usr/bin/printf '{}')
+	trust_status=$(/usr/bin/printf '%s\n' "${status_json}" | /usr/bin/jq -r '.trust_status // "unknown"' 2>/dev/null || /usr/bin/printf 'unknown')
+	trust_reason=$(/usr/bin/printf '%s\n' "${status_json}" | /usr/bin/jq -r '.trust_reason // ""' 2>/dev/null || /usr/bin/printf '')
+	ready=$(/usr/bin/printf '%s\n' "${status_json}" | /usr/bin/jq -r '.ready_to_serve // false' 2>/dev/null || /usr/bin/printf 'false')
+	if [[ "${trust_status}" == "online" ]]; then coordinator="verified"; app_attest="verified"
+	elif [[ "${trust_status}" == "self_signed" ]]; then coordinator="self_signed"; app_attest="pending"
+	elif [[ "${trust_status}" != "unknown" ]]; then coordinator="pending"; app_attest="pending"; fi
+	if [[ "${trust_status}" == "online" && "${ready}" == "true" ]]; then routing="eligible"; fi
+	local detail="${trust_reason:-trust status: ${trust_status}}"
+	if [[ "${mode}" == "--json" ]]; then
+		/usr/bin/jq -cn \
+			--arg appAttest "${app_attest}" --arg coordinator "${coordinator}" \
+			--arg routing "${routing}" --arg detail "${detail}" \
+			'{appAttest:$appAttest, coordinator:$coordinator, routingEligibility:$routing, detail:$detail, checkedAt:(now | todateiso8601)}'
+	else
+		/usr/bin/printf 'App Attest: %s\nCoordinator: %s\nRouting: %s\n%s\n' "${app_attest}" "${coordinator}" "${routing}" "${detail}"
+	fi
+	return 0
+}
+
+drain_provider() {
+	local timeout="${1:-120}"
+	local mode="${2:-}"
+	local started="$(/bin/date +%s)"
+	local now=""
+	local active="false"
+	if ! [[ "${timeout}" =~ '^[0-9]+$' ]]; then timeout=120; fi
+	while :; do
+		active=$(/usr/bin/jq -r '.inference_active // false' "${STATE_FILE}" 2>/dev/null || /usr/bin/printf 'false')
+		if [[ "${active}" != "true" ]]; then
+			if [[ "${mode}" == "--json" ]]; then /usr/bin/jq -cn --arg state "drained" --argjson waited 0 '{state:$state, waited_seconds:$waited}'; else /usr/bin/printf 'Provider is idle; drain complete\n'; fi
+			return 0
+		fi
+		now=$(/bin/date +%s)
+		if (( now - started >= timeout )); then
+			if [[ "${mode}" == "--json" ]]; then /usr/bin/jq -cn --arg state "timed_out" --argjson waited "$((now - started))" '{state:$state, waited_seconds:$waited}'; else /usr/bin/printf 'Timed out waiting for active requests to drain\n' >&2; fi
+			return 1
+		fi
+		/bin/sleep 1
+	done
+}
+
+provider_version_text() {
+	"${DARKBLOOM_BIN}" --version 2>&1 || true
+}
+
+update_check() {
+	local mode="${1:-}"
+	local output=""
+	local current=""
+	local latest=""
+	local state="unknown"
+	if [[ "${mode}" != "--json" && -n "${mode}" ]]; then /usr/bin/printf 'update-check accepts only --json\n' >&2; return 2; fi
+	output=$("${DARKBLOOM_BIN}" update --config "${CONFIG_FILE}" --coordinator "wss://api.darkbloom.dev/ws/provider" --check-only 2>&1) || true
+	current=$(provider_version_text | /usr/bin/grep -Eo 'v?[0-9]+\.[0-9]+\.[0-9]+' | /usr/bin/head -n 1)
+	latest=$(printf '%s\n' "${output}" | /usr/bin/grep -Eo 'v?[0-9]+\.[0-9]+\.[0-9]+' | /usr/bin/tail -n 1)
+	[[ -z "${latest}" ]] && latest="${current}"
+	if printf '%s\n' "${output}" | /usr/bin/grep -Eiq 'up to date|already current'; then state="current"; elif [[ -n "${latest}" && "${latest}" != "${current}" ]]; then state="available"; fi
+	if [[ "${mode}" == "--json" ]]; then
+		/usr/bin/jq -cn --arg current_version "${current#v}" --arg latest_version "${latest#v}" --arg state "${state}" --arg notes "${output}" '{current_version:$current_version, latest_version:$latest_version, state:$state, notes:$notes, checked_at:(now | todateiso8601)}'
+	else
+		printf '%s\n' "${output}"
+	fi
+}
+
+installed_version() {
+	provider_version_text | /usr/bin/grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | /usr/bin/head -n 1
+}
+
+update_is_current() {
+	local checked=""
+	checked=$("${DARKBLOOM_BIN}" update --config "${CONFIG_FILE}" --coordinator "wss://api.darkbloom.dev/ws/provider" --check-only 2>&1) || return 1
+	/usr/bin/printf '%s\n' "${checked}" | /usr/bin/grep -Eiq 'up to date|already current'
+}
+
+# Judged by where things end up: which version is installed, and whether a provider that was running is running again. The
+# updater can report an error after installing (for example when it tries to restart a service this script had unloaded).
+update_install() {
+	local was_running="false" output="" exit_code=0 before="" after="" start_error="" started="true"
+	before=$(installed_version)
+	# The provider also updates itself when it starts (`auto_update`). A serving provider is stopped only for a confirmed update.
+	local check=""
+	check=$(update_check --json | /usr/bin/jq -r '.state // "unknown"' 2>/dev/null) || check="unknown"
+	if [[ "${check}" == "current" ]]; then
+		/usr/bin/printf 'Already up to date (v%s). Nothing was stopped or installed.\n' "${before}"
+		return 0
+	fi
+	if [[ "${check}" != "available" ]]; then
+		/usr/bin/printf "Couldn't confirm there is an update (still v%s). Nothing was stopped or installed.\n" "${before}" >&2
+		return 1
+	fi
+	if job_running "${PROVIDER_LABEL}"; then
+		was_running="true"
+		drain_provider 120 || return 1
+		stop_provider || return 1
+	fi
+	output=$("${DARKBLOOM_BIN}" update --config "${CONFIG_FILE}" --coordinator "wss://api.darkbloom.dev/ws/provider" 2>&1)
+	exit_code=$?
+	after=$(installed_version)
+	if [[ "${was_running}" == "true" ]]; then
+		start_error=$(start_provider 2>&1) || started="false"
+	fi
+	if [[ "${after}" != "${before}" ]] || { (( exit_code == 0 )) && update_is_current; }; then
+		if [[ "${started}" != "true" ]]; then
+			/usr/bin/printf 'Updated to v%s, but the provider did not start again: %s\n' "${after}" "${start_error}" >&2
+			return 1
+		fi
+		/usr/bin/printf 'Updated to v%s.\n' "${after}"
+		(( exit_code == 0 )) || /usr/bin/printf 'The updater also reported: %s\n' "$(/usr/bin/printf '%s\n' "${output}" | /usr/bin/tail -n 1)"
+		return 0
+	fi
+	/usr/bin/printf 'The update was not installed (still v%s).\n%s\n' "${before}" "${output}" >&2
+	[[ "${started}" == "true" ]] || /usr/bin/printf 'The provider also did not start again: %s\n' "${start_error}" >&2
+	return 1
+}
+
+# Picks a concurrency width from a `darkbloom benchmark --sweep` JSON report (schema in the vendor's ThroughputSweepReport: a `decode`
+# array of {batchSize, aggregateTokensPerSecond, perSequenceTokensPerSecond}). The rule is the one the vendor describes for its own
+# default: total throughput is flat once the batch is big enough, so take the SMALLEST width that reaches 95% of the best measured
+# aggregate throughput. That keeps nearly all the speed while giving each request as much of it as possible. Prints
+# "<width><TAB><best tok/s><TAB><width tok/s><TAB><tok/s by width>", or nothing when fewer than three widths were measured (no decision is made).
+tune_select_width() {
+	/usr/bin/jq -r '
+		([.decode[]? | select((.batchSize | type) == "number" and (.aggregateTokensPerSecond | type) == "number" and .batchSize >= 1 and .batchSize <= 8)]
+			| group_by(.batchSize)
+			| map({width: .[0].batchSize, tps: ((map(.aggregateTokensPerSecond) | sort) | .[(length / 2 | floor)])})) as $cells
+		| if ($cells | length) < 3 then empty else
+			($cells | map(.tps) | max) as $best
+			| ($cells | map(select(.tps >= 0.95 * $best)) | sort_by(.width) | .[0]) as $pick
+			| "\($pick.width)\t\($best)\t\($pick.tps)\t\($cells | sort_by(.width) | map("\(.width): \(.tps | round)") | join(", "))"
+		  end
+	' "${1:-/dev/null}" 2>/dev/null
+}
+
+# One timestamped line per tuning step, kept in ~/.darkbloom/tune-last.log (overwritten each run) so a failed tune can be read
+# back afterwards instead of guessed at. Never fails the tune itself.
+tune_log() {
+	/usr/bin/printf '%s %s\n' "$(/bin/date '+%H:%M:%S')" "$*" >>"${TUNE_LOG_FILE:-/dev/null}" 2>/dev/null || true
+}
+
+# Applies one width to the provider config and asks the same cold-start capacity check that `start` uses whether it fits. On any
+# failure the config is put back from $2 and the vendor's capacity wording is left in tune_gate_note.
+tune_try_width() {
+	local width="$1" backup_config="$2" verdict="" admission="" note=""
+	tune_gate_note=""
+	if ! set_serving_limits --concurrency "${width}" >/dev/null 2>&1; then
+		/usr/bin/install -m 600 "${backup_config}" "${CONFIG_FILE}"
+		tune_gate_note="could not save width ${width}"
+		tune_log "width ${width}: could not be written to the config"
+		return 1
+	fi
+	verdict=$(diagnose_provider --json "${CONFIG_FILE}" 2>/dev/null)
+	admission=$(/usr/bin/printf '%s\n' "${verdict}" | /usr/bin/jq -r '.diagnostic.admission // "unknown"' 2>/dev/null)
+	note=$(/usr/bin/printf '%s\n' "${verdict}" | /usr/bin/jq -r '.capacity_line // .recommendation // empty' 2>/dev/null)
+	tune_log "width ${width}: cold capacity check = ${admission:-unknown}${note:+ (${note})}"
+	if [[ "${admission}" == "pass" ]]; then return 0; fi
+	/usr/bin/install -m 600 "${backup_config}" "${CONFIG_FILE}"
+	tune_gate_note="${note:-capacity wasn't confirmed}"
+	return 1
+}
+
+# Takes the provider OFFLINE while it runs (drain, stop, benchmark loads the model and measures five widths, restart) — several
+# minutes. Success means the sweep completed and the provider is back; "no change needed" and "the fastest width doesn't fit in
+# memory here" are normal results with an explanation, not failures. A width is only kept after it passes the capacity check
+# and the provider restarts ready with it; otherwise the previous settings are put back.
+tune_provider() {
+	local model_id="${1:-}"
+	local mode="${2:-}"
+	local running_before="false"
+	local backup_config=""
+	local output_file=""
+	local log_file=""
+	local benchmark_exit=0
+	local pick=""
+	local selected=""
+	local applied=""
+	local best_tps=""
+	local selected_tps=""
+	local current_width=""
+	local floor_width=""
+	local curve=""
+	local reason=""
+	local restored="true"
+	local start_error=""
+	local candidate=""
+	local refused_width=""
+	local refused_note=""
+	local -a candidates
+	TUNE_LOG_FILE="${USER_HOME}/.darkbloom/tune-last.log"
+	if ! is_allowed_download_model "${model_id}"; then /usr/bin/printf 'Model ID is not in the signed/known tuning allowlist\n' >&2; return 2; fi
+	if [[ "${mode}" != "--json" && -n "${mode}" ]]; then /usr/bin/printf 'tune accepts <model-id> [--json]\n' >&2; return 2; fi
+	if [[ -r "${STATE_FILE}" ]] && /usr/bin/jq -e '.inference_active == true' "${STATE_FILE}" >/dev/null 2>&1; then
+		/usr/bin/printf 'An active routed request is present; tuning requires an idle maintenance window\n' >&2
+		return 1
+	fi
+	: >"${TUNE_LOG_FILE}" 2>/dev/null && /bin/chmod 600 "${TUNE_LOG_FILE}" 2>/dev/null
+	current_width=$(configured_max_concurrency)
+	floor_width="${current_width:-4}"
+	tune_log "tune ${model_id}: current width ${current_width:-auto}, provider running: $(job_running "${PROVIDER_LABEL}" && /usr/bin/printf yes || /usr/bin/printf no)"
+	if job_running "${PROVIDER_LABEL}"; then running_before="true"; drain_provider 120 || return 1; stop_provider || return 1; fi
+	backup_config=$(/usr/bin/mktemp "${USER_HOME}/.darkbloom/provider.toml.tune.XXXXXX") || return 1
+	output_file=$(/usr/bin/mktemp "${USER_HOME}/.darkbloom/tune-output.XXXXXX") || { /bin/rm -f "${backup_config}"; return 1; }
+	log_file=$(/usr/bin/mktemp "${USER_HOME}/.darkbloom/tune-log.XXXXXX") || { /bin/rm -f "${backup_config}" "${output_file}"; return 1; }
+	/bin/cp -p "${CONFIG_FILE}" "${backup_config}" || { /bin/rm -f "${backup_config}" "${output_file}" "${log_file}"; return 1; }
+	tune_log "provider stopped; running the benchmark sweep"
+	# The JSON report is on stdout; progress and warnings go to stderr, kept apart so they can't corrupt it.
+	"${DARKBLOOM_BIN}" benchmark --config "${CONFIG_FILE}" --model "${model_id}" --sweep --batch-sizes 1,2,4,6,8 --decode-iterations 2 --kv-backend contiguous >"${output_file}" 2>"${log_file}" || benchmark_exit="$?"
+	tune_log "benchmark finished, exit ${benchmark_exit}"
+	/usr/bin/tail -12 "${log_file}" 2>/dev/null | while IFS= read -r line; do tune_log "  benchmark: ${line}"; done
+	if (( benchmark_exit != 0 )); then
+		/usr/bin/install -m 600 "${backup_config}" "${CONFIG_FILE}"
+		if [[ "${running_before}" == "true" ]] && ! start_error=$(start_and_wait_ready 2>&1); then
+			/usr/bin/printf '%s\n' 'Benchmark failed; the previous provider profile was restored but the provider is not ready' >&2
+			tune_log "restart after failed benchmark did not become ready: ${start_error}"
+		fi
+		/usr/bin/printf 'Benchmark failed (exit %s); configuration was restored\n' "${benchmark_exit}" >&2
+		/usr/bin/tail -3 "${log_file}" >&2 2>/dev/null || true
+		/bin/rm -f "${backup_config}" "${output_file}" "${log_file}"; return 1
+	fi
+	pick=$(tune_select_width "${output_file}")
+	if [[ -z "${pick}" ]]; then
+		reason="The benchmark report didn't contain enough measured widths to choose from; configuration unchanged"
+		tune_log "${reason}"
+	else
+		selected="${pick%%$'\t'*}"
+		best_tps=$(/usr/bin/printf '%s' "${pick}" | /usr/bin/awk -F '\t' '{ printf "%.1f", $2 }')
+		selected_tps=$(/usr/bin/printf '%s' "${pick}" | /usr/bin/awk -F '\t' '{ printf "%.1f", $3 }')
+		curve="${pick##*$'\t'}"
+		tune_log "measured tok/s by width: ${curve}; smallest width within 95% of the best (${best_tps}) is ${selected}"
+		if [[ "${selected}" == "${current_width}" ]]; then
+			reason="Width ${selected} is already the best fit (${selected_tps} of ${best_tps} tok/s); configuration unchanged. Measured tok/s by width: ${curve}"
+		else
+			# Try the chosen width first, then each measured width between it and the current one, widest first, so a Mac that
+			# can't hold the fastest setting still gets the best one that fits.
+			candidates=("${selected}")
+			for candidate in 8 6 4 2 1; do
+				if (( candidate < selected && candidate > floor_width )) && [[ ", ${curve}" == *", ${candidate}: "* ]]; then candidates+=("${candidate}"); fi
+			done
+			applied=""
+			for candidate in "${candidates[@]}"; do
+				if tune_try_width "${candidate}" "${backup_config}"; then applied="${candidate}"; break; fi
+				if [[ -z "${refused_width}" ]]; then refused_width="${candidate}"; refused_note="${tune_gate_note}"; fi
+			done
+			if [[ -n "${applied}" ]]; then
+				selected_tps=$(/usr/bin/printf '%s' "${curve}" | /usr/bin/awk -v w="${applied}" 'BEGIN { RS = ", " } { split($0, p, ": "); if (p[1] == w) printf "%.1f", p[2] }')
+				if [[ "${applied}" == "${selected}" ]]; then
+					reason="Smallest width reaching 95% of the best measured throughput (${selected_tps} of ${best_tps} tok/s). Measured tok/s by width: ${curve}"
+				else
+					reason="Width ${selected} measured fastest but didn't fit in memory on this Mac (${refused_note}); width ${applied} is the best one that does (${selected_tps} of ${best_tps} tok/s). Measured tok/s by width: ${curve}"
+				fi
+				selected="${applied}"
+			else
+				reason="Width ${refused_width} measured fastest, but it didn't pass Darkbloom's memory check on this Mac (${refused_note}), so the width stays at ${current_width:-automatic}. Measured tok/s by width: ${curve}"
+				selected=""
+				selected_tps=""
+			fi
+		fi
+	fi
+	if [[ "${running_before}" == "true" ]]; then
+		tune_log "starting the provider with width ${selected:-${current_width:-auto}}"
+		if ! start_error=$(start_and_wait_ready 2>&1); then
+			tune_log "restart failed: ${start_error}"
+			# A tuned profile is never left active unless its restart is verified.
+			/usr/bin/install -m 600 "${backup_config}" "${CONFIG_FILE}"
+			if ! start_error=$(start_and_wait_ready 2>&1); then
+				tune_log "restart with the previous settings failed too: ${start_error}"
+				/usr/bin/printf '%s\n' 'The previous settings were restored, but the provider is not ready; check its status in a moment' >&2
+				restored="false"
+			else
+				tune_log "provider is ready again on the previous settings"
+				if [[ -n "${applied}" ]]; then
+					reason="Width ${applied} fit in memory but the provider didn't come back ready with it, so the previous configuration was restored"
+				fi
+				selected=""
+				selected_tps=""
+			fi
+		else
+			tune_log "provider is ready"
+		fi
+	fi
+	local shown_width="${selected:-${current_width:-4}}"
+	tune_log "result: width ${shown_width}. ${reason}"
+	if [[ "${mode}" == "--json" ]]; then
+		/usr/bin/jq -cn --arg model_id "${model_id}" --arg reason "${reason}" --arg width "${shown_width}" --arg tps "${selected_tps}" \
+			'{modelID:$model_id, selectedWidth:($width|tonumber? // 4), testedWidths:[1,2,4,6,8], baselineP95TTFT:null, selectedP95TTFT:null, decodeTokensPerSecond:($tps|tonumber? // null), reason:$reason, measuredAt:(now | todateiso8601)}'
+	else
+		/usr/bin/printf 'Model: %s\nWidth: %s\n%s\n' "${model_id}" "${shown_width}" "${reason}"
+	fi
+	/bin/rm -f "${backup_config}" "${output_file}" "${log_file}"
+	[[ "${restored}" == "true" ]]
+}
+
+stop_provider() {
+	# Stop the watchdog first so it cannot relaunch the provider while the
+	# provider job is being unloaded.
+	if [[ -r "${STATE_FILE}" ]] && /usr/bin/jq -e '.inference_active == true' "${STATE_FILE}" >/dev/null 2>&1; then
+		/usr/bin/printf '%s\n' 'An active routed request is present; waiting for it to drain before stopping the provider' >&2
+		drain_provider 120 || return 1
+	fi
+	unload_if_loaded "${WATCHDOG_LABEL}" "${WATCHDOG_PLIST}" || return 1
+	unload_if_loaded "${PROVIDER_LABEL}" "${PROVIDER_PLIST}"
+}
+
+configured_models_json() {
+	if [[ ! -r "${CONFIG_FILE}" ]]; then
+		/usr/bin/printf '[]\n'
+		return
+	fi
+	/usr/bin/awk '
+		/^[[:space:]]*\[backend\][[:space:]]*$/ { in_backend = 1; next }
+		/^[[:space:]]*\[/ { in_backend = 0 }
+		in_backend && /^[[:space:]]*enabled_models[[:space:]]*=/ {
+			line = $0
+			sub(/^[^=]*=/, "", line)
+			sub(/#.*/, "", line)
+			# TOML allows both double-quoted and single-quoted strings, and the vendor start command writes the
+			# single-quoted form. Strip both, or every model name keeps its quotes, never matches the warm model, and the
+			# provider reads as not ready with a restart always queued. The octal escape 047 is a single quote.
+			gsub(/[\[\]"\047]/, "", line)
+			count = split(line, parts, ",")
+			for (i = 1; i <= count; i++) {
+				gsub(/^[[:space:]]+|[[:space:]]+$/, "", parts[i])
+				if (parts[i] != "") print parts[i]
+			}
+			exit
+		}
+	' "${CONFIG_FILE}" | /usr/bin/jq -Rsc 'split("\n") | map(select(length > 0))'
+}
+
+configured_idle_timeout_mins() {
+	if [[ ! -r "${CONFIG_FILE}" ]]; then
+		/usr/bin/printf '\n'
+		return
+	fi
+	/usr/bin/awk '
+		/^[[:space:]]*\[backend\][[:space:]]*$/ { in_backend = 1; next }
+		/^[[:space:]]*\[/ { in_backend = 0 }
+		in_backend && /^[[:space:]]*idle_timeout_mins[[:space:]]*=/ {
+			line = $0
+			sub(/^[^=]*=/, "", line)
+			sub(/#.*/, "", line)
+			gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+			print line
+			exit
+		}
+	' "${CONFIG_FILE}"
+}
+
+configured_max_concurrency() {
+	if [[ ! -r "${CONFIG_FILE}" ]]; then
+		/usr/bin/printf '\n'
+		return
+	fi
+	/usr/bin/awk '
+		/^[[:space:]]*\[backend\][[:space:]]*$/ { in_backend = 1; next }
+		/^[[:space:]]*\[/ { in_backend = 0 }
+		in_backend && /^[[:space:]]*engine_v2_max_concurrent[[:space:]]*=/ {
+			line = $0
+			sub(/^[^=]*=/, "", line)
+			sub(/#.*/, "", line)
+			gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+			print line
+			exit
+		}
+	' "${CONFIG_FILE}"
+}
+
+configured_model_slots() {
+	if [[ ! -r "${CONFIG_FILE}" ]]; then
+		/usr/bin/printf '\n'
+		return
+	fi
+	/usr/bin/awk '
+		/^[[:space:]]*\[backend\][[:space:]]*$/ { in_backend = 1; next }
+		/^[[:space:]]*\[/ { in_backend = 0 }
+		in_backend && /^[[:space:]]*max_model_slots[[:space:]]*=/ {
+			line = $0
+			sub(/^[^=]*=/, "", line)
+			sub(/#.*/, "", line)
+			gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+			print line
+			exit
+		}
+	' "${CONFIG_FILE}"
+}
+
+# Config-only: rewrites engine_v2_max_concurrent and/or max_model_slots under [backend] and nothing else. It never starts, stops
+# or restarts anything; the provider picks the new values up the next time it starts. `--concurrency auto` removes the key so
+# the provider chooses (vendor-tuned, up to 8 on M5 Pro/Max/Ultra). A copy of the previous file is kept beside the config.
+set_serving_limits() {
+	local concurrency="" slots=""
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+			--concurrency) concurrency="${2:-}"; shift 2 ;;
+			--slots) slots="${2:-}"; shift 2 ;;
+			*) /usr/bin/printf 'Usage: set-limits [--concurrency auto|1-8] [--slots 1-4]\n' >&2; return 2 ;;
+		esac
+	done
+	if [[ -z "${concurrency}" && -z "${slots}" ]]; then
+		/usr/bin/printf 'Usage: set-limits [--concurrency auto|1-8] [--slots 1-4]\n' >&2
+		return 2
+	fi
+	if [[ -n "${concurrency}" && "${concurrency}" != "auto" && ! "${concurrency}" =~ '^[1-8]$' ]]; then
+		/usr/bin/printf 'Concurrency must be auto or a number from 1 to 8\n' >&2
+		return 2
+	fi
+	if [[ -n "${slots}" && ! "${slots}" =~ '^[1-4]$' ]]; then
+		/usr/bin/printf 'Model slots must be a number from 1 to 4\n' >&2
+		return 2
+	fi
+	if [[ ! -r "${CONFIG_FILE}" ]] || ! /usr/bin/grep -Eq '^[[:space:]]*\[backend\][[:space:]]*$' "${CONFIG_FILE}"; then
+		/usr/bin/printf 'No [backend] section found in the provider config\n' >&2
+		return 1
+	fi
+	local candidate=""
+	candidate=$(/usr/bin/mktemp "${CONFIG_FILE}.limits.XXXXXX") || return 1
+	/usr/bin/awk -v conc="${concurrency}" -v slots="${slots}" '
+		function flush() {
+			if (conc ~ /^[1-8]$/ && !seen_conc) print "engine_v2_max_concurrent = " conc
+			if (slots != "" && !seen_slots) print "max_model_slots = " slots
+			seen_conc = 1; seen_slots = 1
+		}
+		/^[[:space:]]*\[backend\][[:space:]]*$/ { in_backend = 1; print; next }
+		/^[[:space:]]*\[/ { if (in_backend) flush(); in_backend = 0 }
+		in_backend && /^[[:space:]]*engine_v2_max_concurrent[[:space:]]*=/ {
+			seen_conc = 1
+			if (conc == "") { print; next }                 # not being changed
+			if (conc == "auto") next                        # remove: automatic
+			print "engine_v2_max_concurrent = " conc; next
+		}
+		in_backend && /^[[:space:]]*max_model_slots[[:space:]]*=/ {
+			seen_slots = 1
+			if (slots == "") { print; next }
+			print "max_model_slots = " slots; next
+		}
+		{ print }
+		END { if (in_backend) flush() }
+	' "${CONFIG_FILE}" > "${candidate}" || { /bin/rm -f "${candidate}"; return 1; }
+	if ! /usr/bin/grep -Eq '^[[:space:]]*\[backend\][[:space:]]*$' "${candidate}"; then
+		/bin/rm -f "${candidate}"
+		/usr/bin/printf 'Refusing to write a config without a [backend] section\n' >&2
+		return 1
+	fi
+	/bin/cp -p "${CONFIG_FILE}" "${CONFIG_FILE}.pre-limits" 2>/dev/null || true
+	/usr/bin/install -m 600 "${candidate}" "${CONFIG_FILE}" || { /bin/rm -f "${candidate}"; return 1; }
+	/bin/rm -f "${candidate}"
+	return 0
+}
+
+launch_models_json() {
+	local target_pid="${1:-}"
+	if [[ -z "${target_pid}" ]]; then
+		/usr/bin/printf '[]\n'
+		return
+	fi
+	# The LaunchAgent passes every selected model as `--model <id>`. This is
+	# only used to tell the user when a saved profile is waiting for the next
+	# restart; daemon-state.json remains the authority for actually warm models.
+	/bin/ps -p "${target_pid}" -o command= 2>/dev/null \
+		| /usr/bin/awk '{ for (i = 1; i < NF; i++) if ($i == "--model") print $(i + 1) }' \
+		| /usr/bin/jq -Rsc 'split("\n") | map(select(length > 0))'
+}
+
+launch_idle_timeout_mins() {
+	local target_pid="${1:-}"
+	if [[ -z "${target_pid}" ]]; then
+		/usr/bin/printf '\n'
+		return
+	fi
+	/bin/ps -p "${target_pid}" -o command= 2>/dev/null \
+		| /usr/bin/awk '{ for (i = 1; i < NF; i++) if ($i == "--idle-timeout") { print $(i + 1); exit } }'
+}
+
+recent_capacity_event() {
+	/usr/bin/log show --last 2h --style compact \
+		--predicate 'subsystem == "dev.darkbloom.provider" AND (eventMessage CONTAINS[c] "capacity" OR eventMessage CONTAINS[c] "memory" OR eventMessage CONTAINS[c] "oom" OR eventMessage CONTAINS[c] "out of memory" OR eventMessage CONTAINS[c] "model load")' 2>/dev/null \
+		| /usr/bin/grep -E '^[0-9]{4}-' \
+		| /usr/bin/grep -v '<private>$' \
+		| /usr/bin/tail -n 1 \
+		| /usr/bin/sed -E 's/^.*\] //'
+}
+
+legacy_activity() {
+	local line=""
+	local model=""
+	line=$(/usr/bin/tail -n 1 "${LOG_FILE}" 2>/dev/null || /usr/bin/printf '')
+	if [[ "${line}" == *"Computing weight hash for "* ]]; then
+		model="${line##*for }"
+		# Escape the literal parenthesis for zsh's extended pattern parser so a
+		# normal vendor line such as `Gemma (123 files)` never writes an error
+		# into the JSON status stream.
+		model="${model%% \(*}"
+		/usr/bin/printf 'Hashing %s weights' "${model}"
+	elif [[ "${line}" == *"Weight hash for "* ]]; then
+		model="${line##*for }"
+		model="${model%%:*}"
+		/usr/bin/printf 'Finished hashing %s; waiting for model load' "${model}"
+	elif [[ "${line}" == *"Loading"* || "${line}" == *"loading"* ]]; then
+		line=$(/usr/bin/printf '%s' "${line}" | /usr/bin/sed -E 's/^[^ ]+ [^ ]+ [^:]+: //')
+		/usr/bin/printf '%s' "${line}"
+	else
+		/usr/bin/printf 'Provider process is alive; waiting for the next model event'
+	fi
+}
+
+# The vendor doctor skips its own "model fits in RAM" check, without printing a line, when it can't size the model ("couldn't
+# determine the model size or available memory; skipping the fit check"). Its local model scan does not see the weights its own
+# downloader keeps in a hidden snapshots/.revision-<hash> folder, so on a healthy Mac the check never ran and every cold start was
+# refused as "could not confirm". This estimate stands in only in that case, and only for the plan it can honestly size: exactly
+# one enabled model, at the vendor's automatic serving width, fully downloaded. Anything else (two models, an explicit width, a
+# missing or short weight file, no Metal or vm_stat figure) prints nothing, so the result stays unknown and the start is refused.
+# Needs = weights (the larger of the downloaded manifest and the vendor's last resident figure) + load headroom (the vendor's
+# recorded figure, never below 6.5) + the effective reserve. Use the same two
+# reclaim estimates as SystemMemory.swift and retain the doctor's Metal limit.
+effective_reserve_gb() {
+    /usr/sbin/sysctl -n hw.memsize | /usr/bin/awk -v c="$cap_fraction" -v r="$1" '
+        $1 > 0 { reserve = $1/1073741824*(1-c); if(reserve<2) reserve=2
+            if(r+0>reserve) reserve=r; printf "%.4f",reserve }'
+}
+
+estimate_cold_fit() {
+	local config="${1:-}"
+	local doctor_output="${2:-}"
+	local model="" cache="" manifest="" snap="" entry="" file_path="" file_size="" on_disk=""
+	local manifest_gb="" state_gb="" state_headroom="" weights_gb="" headroom_gb="" reserve_gb="" vm_gb="" metal_gb="" available_gb=""
+	local -a snapshots entries
+	[[ -r "${config}" ]] || return 0
+	model=$(/usr/bin/awk '
+		/^[[:space:]]*\[backend\][[:space:]]*$/ { in_backend = 1; next }
+		/^[[:space:]]*\[/ { in_backend = 0 }
+		in_backend && /^[[:space:]]*enabled_models[[:space:]]*=/ {
+			line = $0; sub(/^[^=]*=/, "", line); sub(/#.*/, "", line)
+			if (line !~ /\]/) exit
+			gsub(/[\[\]"\047]/, "", line)
+			n = 0; count = split(line, parts, ",")
+			for (i = 1; i <= count; i++) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", parts[i]); if (parts[i] != "") { n++; first = parts[i] } }
+			if (n == 1) print first
+			exit
+		}' "${config}" 2>/dev/null)
+	[[ "${model}" =~ '^[A-Za-z0-9._-]+$' ]] || return 0
+	# The 6.5 GB headroom was recorded at the automatic width. A chosen width (global or per model) changes the KV need, which
+	# only the vendor's own per-width check can judge.
+	if /usr/bin/awk '
+		{ line = $0; sub(/#.*/, "", line) }
+		line ~ /^[[:space:]]*\[backend\.engine_v2_max_concurrent_by_model\][[:space:]]*$/ { section = "by_model"; next }
+		line ~ /^[[:space:]]*\[/ { section = "" }
+		line ~ /engine_v2_max_concurrent/ { found = 1 }
+		section == "by_model" && line ~ /=/ { found = 1 }
+		END { exit !found }' "${config}" 2>/dev/null; then
+		return 0
+	fi
+	cache=$(/usr/bin/printf '%s\n' "${doctor_output}" | /usr/bin/awk '/huggingface cache: / { sub(/^.*huggingface cache: /, ""); print; exit }')
+	[[ -n "${cache}" ]] || cache="${USER_HOME}/.cache/huggingface/hub"
+	# Newest snapshot first, hidden ones included (D): the vendor downloader's folder is hidden.
+	snapshots=( "${cache}/models--${model}"/snapshots/*(DN/om) )
+	for snap in "${snapshots[@]}"; do
+		if [[ -r "${snap}/.darkbloom-manifest.json" ]]; then manifest="${snap}/.darkbloom-manifest.json"; break; fi
+	done
+	[[ -n "${manifest}" ]] || return 0
+	# Every file the manifest lists must be on disk at its listed size: a manifest alone is not a downloaded model.
+	entries=( "${(@f)$(/usr/bin/jq -r '.files[]? | "\(.size_bytes)\t\(.path)"' "${manifest}" 2>/dev/null)}" )
+	(( ${#entries[@]} > 0 )) || return 0
+	for entry in "${entries[@]}"; do
+		file_size="${entry%%$'\t'*}"
+		file_path="${entry#*$'\t'}"
+		[[ "${file_size}" == <1-> && -n "${file_path}" && "${file_path}" != /* && "${file_path}" != *..* ]] || return 0
+		on_disk=$(/usr/bin/stat -f %z "${manifest:h}/${file_path}" 2>/dev/null || /usr/bin/printf '')
+		[[ "${on_disk}" == "${file_size}" ]] || return 0
+	done
+	manifest_gb=$(/usr/bin/jq -r '[.files[].size_bytes] | add / 1073741824' "${manifest}" 2>/dev/null || /usr/bin/printf '')
+	[[ "${manifest_gb}" == <->(|.<->) ]] || return 0
+	if [[ -r "${STATE_FILE}" ]]; then
+		state_gb=$(/usr/bin/jq -r --arg m "${model}" '[.autopilot_state.resident_models[]? | select(.model_id == $m) | .weights_gb | numbers] | max // empty' "${STATE_FILE}" 2>/dev/null || /usr/bin/printf '')
+		state_headroom=$(/usr/bin/jq -r '.capacity.load_headroom_gb | numbers' "${STATE_FILE}" 2>/dev/null || /usr/bin/printf '')
+	fi
+	# 6.5 GB is the load headroom the vendor itself recorded on this Mac (daemon-state capacity.load_headroom_gb); never go below it.
+	headroom_gb=$(/usr/bin/awk -v s="${state_headroom}" 'BEGIN { h = 6.5; if (s != "" && s + 0 > h) h = s + 0; printf "%.4f", h }')
+	# A reserve this can't read (4e1, quoted, negative) is not zero: give up rather than under-count it.
+	reserve_gb=$(/usr/bin/awk -F '=' '/^[[:space:]]*memory_reserve_gb[[:space:]]*=/ { value=$2; sub(/#.*/, "", value); gsub(/[[:space:]]/, "", value); print (value ~ /^[0-9]+(\.[0-9]+)?$/ ? value : "bad"); exit }' "${config}" 2>/dev/null)
+	[[ "${reserve_gb}" != "bad" ]] || return 0
+	[[ -n "${reserve_gb}" ]] || reserve_gb="0"
+	weights_gb=$(/usr/bin/awk -v a="${manifest_gb}" -v b="${state_gb:-0}" 'BEGIN { printf "%.4f", (b + 0 > a + 0 ? b : a) }')
+    reserve_gb=$(effective_reserve_gb "$reserve_gb")
+    [[ -n "$reserve_gb" ]] || return 0
+    vm_gb=$(/usr/bin/vm_stat 2>/dev/null | /usr/bin/awk '
+        /page size of/ { for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+$/) size = $i }
+        /^Pages (free|speculative|inactive|purgeable):|^File-backed pages:/ {
+            v=$NF; sub(/\.$/, "", v); if (v ~ /^[0-9]+$/) counts[$2]=v
+        }
+        END {
+            if (size<=0 || length(counts)!=5) exit
+            inactive=counts["speculative:"]+counts["inactive:"]
+            cached=counts["pages:"]+counts["purgeable:"]
+            pages=counts["free:"]+(inactive>cached ? inactive : cached)
+            if (pages>0) printf "%.4f", pages*size/1073741824
+        }')
+	[[ -n "${vm_gb}" ]] || return 0
+	metal_gb=$(/usr/bin/printf '%s\n' "${doctor_output}" | /usr/bin/awk '/metal gpu: .* GB working set/ { v = $0; sub(/ GB working set.*$/, "", v); sub(/^.* /, "", v); if (v ~ /^[0-9.]+$/ && v + 0 > 0) print v; exit }')
+	[[ -n "${metal_gb}" ]] || return 0
+	available_gb=$(/usr/bin/awk -v vm="${vm_gb}" -v metal="${metal_gb}" 'BEGIN { a = vm; if (metal + 0 < a) a = metal; printf "%.1f", a }')
+	/usr/bin/awk -v w="${weights_gb}" -v h="${headroom_gb}" -v r="${reserve_gb}" -v a="${available_gb}" 'BEGIN { printf "%.1f %s %.1f\n", w + h + r, a, w + h }'
+}
+
+diagnose_provider() {
+	local output_mode="${1:-}"
+	local diagnostic_config="${2:-${CONFIG_FILE}}"
+	local doctor_output=""
+	local capacity_line=""
+	local vm_pid=""
+	local vm_rss_gb=""
+	local vm_metrics=""
+	local pressure_label=""
+	local pressure_is_primary="false"
+	local docker_runtime="false"
+	local docker_settings_file="${USER_HOME}/Library/Group Containers/group.com.docker/settings-store.json"
+	local docker_memory_mib=""
+	local docker_cpus=""
+	local docker_swap_mib=""
+	local physical_memory_gb=""
+	local provider_reserve_gb=""
+	local model_required_gb=""
+	local docker_allocation_constrains_admission="false"
+	local docker_allocation_shortfall_gb=""
+	local recommendation=""
+	local operational_note=""
+	local prevents_sleep="false"
+	local login_required_after_reboot="false"
+	local doctor_exit="0"
+	local admission_status="unknown"
+	local checked_at=""
+	local provider_pid=""
+	local state_pid=""
+	local state_written_at=""
+	local state_age_secs=""
+	local warm_model=""
+	local warm_model_present="false"
+	local capacity_shortage_gb=""
+
+	checked_at=$(/bin/date +%s)
+	doctor_output=$("${DARKBLOOM_BIN}" doctor --config "${diagnostic_config}" 2>&1)
+	doctor_exit="$?"
+	if /usr/bin/printf '%s\n' "${doctor_output}" | /usr/bin/grep -q '\[PASS\] model fits in RAM'; then
+		admission_status="pass"
+	elif /usr/bin/printf '%s\n' "${doctor_output}" | /usr/bin/grep -q '\[FAIL\] model fits in RAM'; then
+		admission_status="fail"
+	elif [[ "${doctor_exit}" != "0" ]]; then
+		admission_status="error"
+	fi
+	if /usr/bin/printf '%s\n' "${doctor_output}" | /usr/bin/grep -q 'sleep prevention — system sleep is currently prevented'; then
+		prevents_sleep="true"
+	fi
+	if /usr/bin/printf '%s\n' "${doctor_output}" | /usr/bin/grep -q 'automatic login — automatic login is not configured'; then
+		login_required_after_reboot="true"
+	fi
+	if [[ "${prevents_sleep}" == "true" && "${login_required_after_reboot}" == "true" ]]; then
+		operational_note="Darkbloom is keeping this Mac awake while it runs; after a reboot, sign in once before it can attest again"
+	elif [[ "${prevents_sleep}" == "true" ]]; then
+		operational_note="Darkbloom is keeping this Mac awake while it runs"
+	elif [[ "${login_required_after_reboot}" == "true" ]]; then
+		operational_note="After a reboot, sign in once before Darkbloom can attest again"
+	fi
+	capacity_line=$( /usr/bin/printf '%s\n' "${doctor_output}" \
+		| /usr/bin/awk '/model fits in RAM/ { sub(/^.*model fits in RAM — /, ""); print; exit }' )
+	if [[ -n "${capacity_line}" ]]; then
+		model_required_gb=$(/usr/bin/printf '%s\n' "${capacity_line}" | /usr/bin/awk '
+			{
+				required = $0; sub(/^.*needs ~?/, "", required); sub(/ GB.*$/, "", required)
+				if (required ~ /^[0-9.]+$/) print required
+			}')
+		capacity_shortage_gb=$(/usr/bin/printf '%s\n' "${capacity_line}" | /usr/bin/awk '
+			{
+				required = $0; sub(/^.*needs ~?/, "", required); sub(/ GB.*$/, "", required)
+				available = $0; sub(/^.*only /, "", available); sub(/ GB.*$/, "", available)
+				if (required ~ /^[0-9.]+$/ && available ~ /^[0-9.]+$/) printf "%.1f", required - available
+			}')
+	fi
+	# Doctor ran cleanly but gave no fit verdict: it skipped its own check (see estimate_cold_fit). Judge with the local estimate
+	# instead, in the same "needs ~X GB …, only Y GB available" form the rest of this function parses. Anything the estimate can't
+	# size stays unknown, which still refuses the start.
+	if [[ "${admission_status}" == "unknown" && "${doctor_exit}" == "0" && -z "${capacity_line}" ]]; then
+		local fit_estimate="" est_needs="" est_available="" est_model=""
+		local -a est_fields
+		fit_estimate=$(estimate_cold_fit "${diagnostic_config}" "${doctor_output}")
+		if [[ "${fit_estimate}" == <->.<->" "<->.<->" "<->.<-> ]]; then
+			est_fields=( ${=fit_estimate} )
+			est_needs="${est_fields[1]}"
+			est_available="${est_fields[2]}"
+			# The Docker shortfall below adds the provider reserve itself, so hand it the need without the reserve.
+			est_model="${est_fields[3]}"
+			model_required_gb="${est_model}"
+			if /usr/bin/awk -v n="${est_needs}" -v a="${est_available}" 'BEGIN { exit !(n <= a) }'; then
+				admission_status="pass"
+				capacity_line="needs ~${est_needs} GB, ${est_available} GB available (local estimate; Darkbloom's own fit check was skipped)"
+			else
+				admission_status="fail"
+				capacity_line="needs ~${est_needs} GB, only ${est_available} GB available (local estimate; Darkbloom's own fit check was skipped)"
+				capacity_shortage_gb=$(/usr/bin/awk -v n="${est_needs}" -v a="${est_available}" 'BEGIN { printf "%.1f", n - a }')
+			fi
+		fi
+	fi
+	# A cold-admission failure while a fresh provider state still has a warm
+	# model does not mean serving failed. It only says another/cold model cannot
+	# be admitted with the current resident footprint.
+	provider_pid=$(job_pid "${PROVIDER_LABEL}")
+	if [[ -n "${provider_pid}" && -r "${STATE_FILE}" ]]; then
+		state_pid=$(/usr/bin/jq -r '.pid // empty' "${STATE_FILE}" 2>/dev/null || /usr/bin/printf '')
+		state_written_at=$(/usr/bin/jq -r '.written_at // empty' "${STATE_FILE}" 2>/dev/null || /usr/bin/printf '')
+		warm_model=$(/usr/bin/jq -r '.warm_models[0] // empty' "${STATE_FILE}" 2>/dev/null || /usr/bin/printf '')
+		if [[ -n "${state_written_at}" ]]; then
+			state_age_secs=$(/usr/bin/awk -v now="${checked_at}" -v written="${state_written_at}" 'BEGIN { age = now - written; if (age < 0) age = 0; printf "%d", age }')
+		fi
+		if [[ "${state_pid}" == "${provider_pid}" && -n "${warm_model}" && -n "${state_age_secs}" && ${state_age_secs} -le 10 ]]; then
+			warm_model_present="true"
+            if [[ -z "$model_required_gb" ]]; then
+                model_required_gb=$(/usr/bin/jq -r --arg id "$warm_model" '
+                    .capacity.load_headroom_gb as $h | .autopilot_state.resident_models[]?
+                    | select(.model_id == $id and (.weights_gb | type) == "number" and ($h | type) == "number")
+                    | .weights_gb + $h' "$STATE_FILE" | /usr/bin/head -1)
+            fi
+		fi
+	fi
+	vm_metrics=$(/bin/ps -axo pid=,rss=,command= 2>/dev/null \
+		| /usr/bin/awk '/com\.apple\.Virtualization\.VirtualMachine/ { printf "%s %.1f", $1, $2 / 1048576; exit }')
+	if [[ -n "${vm_metrics}" ]]; then
+		vm_pid="${vm_metrics%% *}"
+		vm_rss_gb="${vm_metrics##* }"
+	fi
+	if /bin/ps -axo command= 2>/dev/null | /usr/bin/grep -q 'com\.docker\.virtualization.*Docker\.raw'; then
+		docker_runtime="true"
+	fi
+	# Report the ceiling as metadata only.
+	if [[ -r "${docker_settings_file}" ]]; then
+		docker_memory_mib=$(/usr/bin/jq -r '.MemoryMiB // empty' "${docker_settings_file}" 2>/dev/null || /usr/bin/printf '')
+		docker_cpus=$(/usr/bin/jq -r '.Cpus // empty' "${docker_settings_file}" 2>/dev/null || /usr/bin/printf '')
+		docker_swap_mib=$(/usr/bin/jq -r '.SwapMiB // empty' "${docker_settings_file}" 2>/dev/null || /usr/bin/printf '')
+	fi
+	physical_memory_gb=$(/usr/sbin/sysctl -n hw.memsize 2>/dev/null | /usr/bin/awk '{ printf "%.1f", $1 / 1073741824 }')
+	provider_reserve_gb=$(/usr/bin/awk -F '=' '/^[[:space:]]*memory_reserve_gb[[:space:]]*=/ { value=$2; sub(/#.*/, "", value); sub(/;.*/, "", value); gsub(/[[:space:]]/, "", value); if (value ~ /^[0-9.]+$/) print value; exit }' "${diagnostic_config}" 2>/dev/null || /usr/bin/printf '')
+    # A Docker limit is never evidence of live consumption.
+    local effective_reserve=$(effective_reserve_gb "$provider_reserve_gb")
+	if [[ -n "${vm_rss_gb}" && "${docker_runtime}" == "true" ]]; then
+		pressure_label="Docker Desktop VM"
+	elif [[ -n "${vm_rss_gb}" ]]; then
+		pressure_label="Virtualization VM"
+	fi
+	if [[ -n "${vm_rss_gb}" ]]; then
+		pressure_is_primary=$(/usr/bin/awk -v rss="${vm_rss_gb}" -v shortage="${capacity_shortage_gb:-0}" 'BEGIN {
+			if (rss >= 6 && (shortage <= 0 || rss >= shortage * 0.25)) print "true"; else print "false"
+		}')
+		if [[ "${pressure_is_primary}" != "true" && -n "${pressure_label}" ]]; then
+			pressure_label="${pressure_label} (secondary)"
+		fi
+	fi
+	if [[ "${warm_model_present}" == "true" ]]; then
+		local warm_note="a warm model is already resident; this check measures cold-restart headroom, not current serving health"
+		if [[ -n "${operational_note}" ]]; then
+			operational_note="${operational_note}; ${warm_note}"
+		else
+			operational_note="${warm_note}"
+		fi
+	fi
+
+    if [[ "$warm_model_present" == "true" ]]; then
+        recommendation="The model is loaded. Additional capacity does not measure whether this model can keep serving."
+    elif [[ "$admission_status" == "fail" && -n "$capacity_line" ]]; then
+        recommendation="Start checks again every 10 seconds for up to four retries when preload memory is short."
+	elif [[ "${admission_status}" == "pass" ]]; then
+		recommendation="Cold-start RAM admission passed"
+	else
+		recommendation="Readiness diagnostic could not confirm cold-start RAM admission"
+	fi
+
+	if [[ "${output_mode}" == "--json" ]]; then
+		/usr/bin/jq -cn \
+			--arg effective_reserve "$effective_reserve" --arg cap_fraction "$cap_fraction" --arg model_required "$model_required_gb" --arg capacity_line "${capacity_line}" \
+			--arg vm_pid "${vm_pid}" \
+			--arg vm_rss_gb "${vm_rss_gb}" \
+			--arg pressure_label "${pressure_label}" \
+			--arg pressure_is_primary "${pressure_is_primary}" \
+			--arg docker_memory_mib "${docker_memory_mib}" \
+			--arg docker_cpus "${docker_cpus}" \
+			--arg docker_swap_mib "${docker_swap_mib}" \
+			--arg docker_allocation_constrains_admission "${docker_allocation_constrains_admission}" \
+			--arg docker_allocation_shortfall_gb "${docker_allocation_shortfall_gb}" \
+			--arg recommendation "${recommendation}" \
+			--arg operational_note "${operational_note}" \
+			--arg warm_model "${warm_model}" \
+			--arg warm_model_present "${warm_model_present}" \
+			--arg prevents_sleep "${prevents_sleep}" \
+			--arg login_required_after_reboot "${login_required_after_reboot}" \
+			--arg doctor_exit "${doctor_exit}" \
+			--arg admission_status "${admission_status}" \
+			--arg checked_at "${checked_at}" \
+			'{reserve_gb: ($effective_reserve|tonumber? // null), cap_fraction: ($cap_fraction|tonumber), required_gb: ($model_required|tonumber? // null), capacity_line: ($capacity_line | if . == "" then null else . end), pressure_source: (if $vm_pid != "" then {kind: "virtual_machine", label: $pressure_label, is_primary: ($pressure_is_primary == "true"), pid: ($vm_pid | tonumber), rss_gb: ($vm_rss_gb | tonumber), configured_gb: ($docker_memory_mib | (tonumber? // null) | if . == null then null else . / 1024 end), cpus: ($docker_cpus | tonumber? // null), swap_gb: ($docker_swap_mib | (tonumber? // null) | if . == null then null else . / 1024 end), configured_allocation_constrains_admission: ($docker_allocation_constrains_admission == "true"), configured_allocation_shortfall_gb: ($docker_allocation_shortfall_gb | if . == "" then null else tonumber end)} elif $docker_memory_mib != "" then {kind: "docker_configuration", label: "Docker Desktop (engine stopped)", is_primary: false, pid: null, rss_gb: null, configured_gb: ($docker_memory_mib | (tonumber? // null) | if . == null then null else . / 1024 end), cpus: ($docker_cpus | tonumber? // null), swap_gb: ($docker_swap_mib | (tonumber? // null) | if . == null then null else . / 1024 end), configured_allocation_constrains_admission: ($docker_allocation_constrains_admission == "true"), configured_allocation_shortfall_gb: ($docker_allocation_shortfall_gb | if . == "" then null else tonumber end)} else null end), recommendation: $recommendation, diagnostic: {checked_at: ($checked_at | tonumber), exit_code: ($doctor_exit | tonumber), admission: $admission_status}, operations: {note: ($operational_note | if . == "" then null else . end), warm_model: ($warm_model | if . == "" then null else . end), cold_restart_headroom_only: ($warm_model_present == "true"), prevents_sleep: ($prevents_sleep == "true"), login_required_after_reboot: ($login_required_after_reboot == "true")}}'
+	else
+		if [[ "${admission_status}" == "fail" && -n "${capacity_line}" ]]; then
+			/usr/bin/printf '%s\n' "${capacity_line}"
+		elif [[ "${admission_status}" == "pass" ]]; then
+			/usr/bin/printf '%s\n' "Cold-start RAM admission passed"
+		else
+			/usr/bin/printf '%s\n' "Readiness diagnostic could not confirm cold-start RAM admission"
+		fi
+		/usr/bin/printf '%s\n' "${recommendation}"
+		if [[ -n "${operational_note}" ]]; then
+			/usr/bin/printf '%s\n' "${operational_note}"
+		fi
+	fi
+}
+
+network_snapshot() {
+	# An intentionally on-demand view of the public network. It is not a
+	# watcher, does not store results, and does not use this account's API key.
+	local mode="${1:-}"
+	local pricing_json=""
+	local stats_json=""
+	local configured_models='[]'
+	local captured_at=""
+	local snapshot=""
+
+	setopt local_options pipefail
+	pricing_json=$(/usr/bin/curl -fsSL --connect-timeout 5 --max-time 20 "${NETWORK_PRICING_URL}" 2>/dev/null \
+		| /usr/bin/jq -ce 'if type == "array" then {prices: .} else {prices: (.prices // .models // [])} end' 2>/dev/null)
+	if [[ "$?" != "0" ]]; then
+		if [[ "${mode}" == "--json" ]]; then
+			/usr/bin/jq -cn --arg error "Could not read Darkbloom's public pricing feed" '{error: $error}'
+		else
+			/usr/bin/printf '%s\n' "Could not read Darkbloom's public pricing feed" >&2
+		fi
+		return 1
+	fi
+
+	# The raw public stats response carries geography/time-series data and can be
+	# hundreds of kilobytes. Reduce it in the pipeline before it ever reaches a
+	# shell variable or a command argument.
+	stats_json=$(/usr/bin/curl -fsSL --connect-timeout 5 --max-time 20 "${NETWORK_STATS_URL}" 2>/dev/null \
+		| /usr/bin/jq -ce '{active_providers, network_capacity_tps, network_utilization, models: (.models // []), model_earnings: (.model_earnings // null), serving_now: ([.providers[]? | select((.current_model // "") != "") | {chip, model: .current_model, busy: (if .status == "serving" then 1 else 0 end)}] | group_by([.chip, .model]) | map({chip: .[0].chip, model: .[0].model, machines: length, busy: (map(.busy) | add)})), chip_memory: ([.providers[]? | select((.memory_gb // 0) > 0) | {chip, memory_gb}] | group_by(.chip) | map({chip: .[0].chip, memory_gb: (map(.memory_gb) | sort | .[(length / 2 | floor)])}))}' 2>/dev/null)
+	if [[ "$?" != "0" ]]; then
+		if [[ "${mode}" == "--json" ]]; then
+			/usr/bin/jq -cn --arg error "Could not read Darkbloom's public network-statistics feed" '{error: $error}'
+		else
+			/usr/bin/printf '%s\n' "Could not read Darkbloom's public network-statistics feed" >&2
+		fi
+		return 1
+	fi
+
+	configured_models=$(configured_models_json)
+	captured_at=$(/bin/date -u +"%Y-%m-%dT%H:%M:%SZ")
+	snapshot=$(/usr/bin/jq -cn \
+		--arg captured_at "${captured_at}" \
+		--argjson pricing "${pricing_json}" \
+		--argjson stats "${stats_json}" \
+		--argjson configured "${configured_models}" '
+		($stats.models // [] | INDEX(.id)) as $networkModels
+		| {
+			captured_at: $captured_at,
+			source: {
+				pricing: "https://api.darkbloom.dev/v1/pricing",
+				stats: "https://api.darkbloom.dev/v1/stats"
+			},
+			network: {
+				active_providers: ($stats.active_providers // null),
+				active_requests: ($stats.network_utilization.active_requests // null),
+				queued_requests: ($stats.network_utilization.queued_requests // null),
+				utilization_percent: (($stats.network_utilization.utilization // 0) * 100),
+				bottleneck_model: ($stats.network_utilization.bottleneck_model // null),
+				capacity_tps: ($stats.network_capacity_tps // null)
+			},
+			configured_models: $configured,
+			model_earnings: ($stats.model_earnings // null),
+			serving_now: ($stats.serving_now // []),
+			chip_memory: ($stats.chip_memory // []),
+			models: [
+				($pricing.prices // [])[] as $price
+				| {
+						id: ($price.model // $price.model_id // $price.id),
+						input_price_usd: ($price.input_usd // $price.input_price_usd // $price.input // null),
+						output_price_usd: ($price.output_usd // $price.output_price_usd // $price.output // null),
+						cache_read_price_usd: ($price.cache_read_usd // $price.cache_read_price_usd // null),
+						providers: ($networkModels[($price.model // $price.model_id // $price.id)].providers // 0),
+						configured: (($configured | index($price.model // $price.model_id // $price.id)) != null),
+						bottleneck: ($stats.network_utilization.bottleneck_model == ($price.model // $price.model_id // $price.id))
+				}
+			]
+		}') || {
+		if [[ "${mode}" == "--json" ]]; then
+			/usr/bin/jq -cn --arg error "Could not summarize the public Darkbloom feeds" '{error: $error}'
+		else
+			/usr/bin/printf '%s\n' "Could not summarize the public Darkbloom feeds" >&2
+		fi
+		return 1
+	}
+
+	if [[ "${mode}" == "--json" ]]; then
+		/usr/bin/printf '%s\n' "${snapshot}"
+		return 0
+	fi
+
+	/usr/bin/printf '%s\n' "${snapshot}" | /usr/bin/jq -r '
+		"Public network snapshot (\(.captured_at))",
+		("Network: " + ((.network.active_providers // "?") | tostring) + " providers • " + ((.network.active_requests // "?") | tostring) + " active requests • " + ((.network.queued_requests // "?") | tostring) + " queued • bottleneck: " + (.network.bottleneck_model // "none")),
+		(.models[] | select(.configured) | "Configured " + .id + ": " + ((.input_price_usd // "?") | tostring) + " input / " + ((.output_price_usd // "?") | tostring) + " output per 1M tokens • " + (.providers | tostring) + " advertising • " + (if .bottleneck then "current network bottleneck" else "not the current bottleneck" end)),
+		"This is a global, moment-in-time signal—not a personal earnings forecast."
+	'
+}
+
+SCHEDULE_SAVED_FILE="${USER_HOME}/.darkbloom/schedule-saved-at"
+# The schedule the *running* provider loaded, kept when a later edit is saved so off-hours is still judged by the hours the provider
+# is actually enforcing until it restarts. {"started_at": <provider start>, "schedule": {...}}
+SCHEDULE_RUNNING_FILE="${USER_HOME}/.darkbloom/schedule-running.json"
+
+# The saved `[schedule]` as {"enabled":bool,"windows":[{"days":["mon",...],"start":"22:00","end":"07:00"}]}. Reads the file the way
+# the vendor writes it (`[schedule]` + `[[schedule.windows]]`, single or double quotes); no [schedule] means always available.
+configured_schedule_json() {
+	if [[ ! -r "${CONFIG_FILE}" ]]; then
+		/usr/bin/printf '{"enabled":false,"windows":[]}\n'
+		return
+	fi
+	/usr/bin/awk '
+		function value(line) {
+			sub(/^[^=]*=/, "", line); sub(/#.*/, "", line)
+			gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+			return line
+		}
+		function flush() { if (in_window) print "window\t" days "\t" start "\t" finish; in_window = 0 }
+		/^[[:space:]]*\[schedule\][[:space:]]*(#.*)?$/ { flush(); section = "schedule"; next }
+		/^[[:space:]]*\[\[schedule\.windows\]\][[:space:]]*(#.*)?$/ { flush(); section = "window"; in_window = 1; days = ""; start = ""; finish = ""; next }
+		/^[[:space:]]*\[/ { flush(); section = ""; next }
+		section == "schedule" && /^[[:space:]]*enabled[[:space:]]*=/ { print "enabled\t" (value($0) == "true" ? "true" : "false"); next }
+		section == "window" && /^[[:space:]]*days[[:space:]]*=/ { v = value($0); gsub(/[\[\]"\047,]/, " ", v); gsub(/[[:space:]]+/, " ", v); gsub(/^ | $/, "", v); days = v; next }
+		section == "window" && /^[[:space:]]*start[[:space:]]*=/ { v = value($0); gsub(/["\047]/, "", v); start = v; next }
+		section == "window" && /^[[:space:]]*end[[:space:]]*=/ { v = value($0); gsub(/["\047]/, "", v); finish = v; next }
+		END { flush() }
+	' "${CONFIG_FILE}" | /usr/bin/jq -Rsc '
+		split("\n") | map(select(length > 0) | split("\t")) as $rows
+		| { enabled: (([$rows[] | select(.[0] == "enabled")][0][1]) == "true"),
+		    windows: [$rows[] | select(.[0] == "window") | { days: (.[1] | split(" ") | map(select(length > 0))), start: .[2], end: .[3] }] }'
+}
+
+# True when the saved schedule is off or a window is open right now. DARKBLOOM_SCHEDULE_NOW="Mon 23:00" overrides the clock (tests).
+schedule_open_now() {
+	local now_text="${DARKBLOOM_SCHEDULE_NOW:-$(LC_ALL=C /bin/date '+%a %H:%M')}"
+	configured_schedule_json | /usr/bin/jq -e --arg now "${now_text}" '
+		def mins: split(":") | ((.[0] | tonumber) * 60 + (.[1] | tonumber));
+		def dayindex: {"mon":0,"tue":1,"wed":2,"thu":3,"fri":4,"sat":5,"sun":6}[ascii_downcase];
+		($now | split(" ")) as $n
+		| ((($n[0][0:3]) | dayindex) * 1440 + ($n[1] | mins)) as $m
+		| if (.enabled | not) then true
+		  else any(.windows[]; . as $w | ($w.start | mins) as $s | ($w.end | mins) as $e
+		      | (if $s == $e then 1440 elif $e > $s then $e - $s else $e + 1440 - $s end) as $len
+		      | any($w.days[]; ((($m - ((dayindex * 1440) + $s)) + 10080) % 10080) < $len)) end' >/dev/null 2>&1
+}
+
+# The saved schedule plus whether the running provider still has an older one (saved after it started means it needs a restart),
+# and the schedule the running provider actually holds (null when that can't be known).
+schedule_state_json() {
+	local running="${1:-false}" started_at="${2:-0}"
+	local saved_at="" restart_required="false" schedule="" running_schedule="null"
+	schedule=$(configured_schedule_json) || schedule='{"enabled":false,"windows":[]}'
+	[[ -r "${SCHEDULE_SAVED_FILE}" ]] && saved_at=$(/usr/bin/tr -dc '0-9' < "${SCHEDULE_SAVED_FILE}")
+	if [[ "${running}" == "true" && -n "${saved_at}" && "${started_at}" != "0" ]] && /usr/bin/awk -v saved="${saved_at}" -v started="${started_at}" 'BEGIN { exit !(saved + 0 > started + 0) }'; then
+		restart_required="true"
+	fi
+	if [[ "${running}" == "true" ]]; then
+		if [[ "${restart_required}" == "true" ]]; then
+			running_schedule=$(/usr/bin/jq -c --argjson started "${started_at}" 'select(.started_at == $started) | .schedule' "${SCHEDULE_RUNNING_FILE}" 2>/dev/null) || running_schedule=""
+			[[ -n "${running_schedule}" ]] || running_schedule="null"
+		else
+			running_schedule="${schedule}"
+		fi
+	fi
+	/usr/bin/jq -c --arg saved "${saved_at}" --arg restart "${restart_required}" --argjson running "${running_schedule}" \
+		'. + {saved_at: ($saved | tonumber? // null), restart_required: ($restart == "true"), running_schedule: $running}' <<< "${schedule}"
+}
+
+# Config-only, like set-limits: rewrites the `[schedule]` section and nothing else, never starts/stops/restarts anything.
+#   --window mon,tue@22:00-07:00   (repeat up to 8 times; replaces the windows and turns the schedule on unless --off is also given)
+#   --off                          turn the schedule off but keep the windows for later (no windows saved = just remove the section)
+#   --clear                        remove the [schedule] section entirely (always available, no windows kept)
+#   --on                           turn a saved schedule back on
+# The candidate file is checked with the vendor's own `schedule --show` before it replaces the real config, and a copy of the
+# previous config is kept beside it as provider.toml.pre-schedule.
+set_schedule() {
+	local off="false" on="false" clear="false" arg="" windows=() spec="" days="" st="" en=""
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+			--clear) clear="true"; shift ;;
+			--off) off="true"; shift ;;
+			--on) on="true"; shift ;;
+			--window) windows+=("${2:-}"); shift 2 ;;
+			*) /usr/bin/printf 'Usage: set-schedule {--clear | --off | --on | --window days@HH:MM-HH:MM [--window ...]}\n' >&2; return 2 ;;
+		esac
+	done
+	if [[ "${off}" == "true" && "${on}" == "true" ]]; then /usr/bin/printf 'Choose --on or --off, not both\n' >&2; return 2; fi
+	if [[ "${clear}" == "true" && ( "${off}" == "true" || "${on}" == "true" || ${#windows[@]} -gt 0 ) ]]; then
+		/usr/bin/printf '%s\n' '--clear stands alone' >&2; return 2
+	fi
+	if [[ "${clear}" != "true" && "${off}" != "true" && "${on}" != "true" && ${#windows[@]} -eq 0 ]]; then
+		/usr/bin/printf 'Usage: set-schedule {--clear | --off | --on | --window days@HH:MM-HH:MM [--window ...]}\n' >&2; return 2
+	fi
+	if (( ${#windows[@]} > 8 )); then /usr/bin/printf 'The provider takes at most 8 windows\n' >&2; return 2; fi
+	if [[ ! -r "${CONFIG_FILE}" ]]; then /usr/bin/printf 'The provider config could not be read\n' >&2; return 1; fi
+
+	local windows_json='[]' day=""
+	for arg in "${windows[@]}"; do
+		if ! [[ "${arg}" =~ '^([a-z]{3}(,[a-z]{3})*)@([0-9]{1,2}):([0-9]{2})-([0-9]{1,2}):([0-9]{2})$' ]]; then
+			/usr/bin/printf 'Not a window (days@HH:MM-HH:MM): %s\n' "${arg}" >&2; return 2
+		fi
+		days="${match[1]}"
+		local sh="${match[3]}" sm="${match[4]}" eh="${match[5]}" em="${match[6]}"
+		if (( 10#${sh} > 23 || 10#${eh} > 23 || 10#${sm} > 59 || 10#${em} > 59 )); then /usr/bin/printf 'Not a 24-hour time in: %s\n' "${arg}" >&2; return 2; fi
+		for day in ${(s:,:)days}; do
+			case "${day}" in mon|tue|wed|thu|fri|sat|sun) ;; *) /usr/bin/printf 'Unknown day %s (use mon…sun)\n' "${day}" >&2; return 2 ;; esac
+		done
+		st=$(/usr/bin/printf '%02d:%02d' "$((10#${sh}))" "$((10#${sm}))")
+		en=$(/usr/bin/printf '%02d:%02d' "$((10#${eh}))" "$((10#${em}))")
+		windows_json=$(/usr/bin/jq -c --arg days "${days}" --arg s "${st}" --arg e "${en}" \
+			'. + [{days: ($days | split(",") | unique | sort_by(. as $d | ["mon","tue","wed","thu","fri","sat","sun"] | index($d))), start: $s, end: $e}]' <<< "${windows_json}")
+	done
+
+	# The final state: new windows (enabled) or the saved ones, with the requested on/off.
+	local current="" enabled="true"
+	current=$(configured_schedule_json) || current='{"enabled":false,"windows":[]}'
+	if (( ${#windows[@]} == 0 )); then windows_json=$(/usr/bin/jq -c '.windows' <<< "${current}"); fi
+	[[ "${off}" == "true" ]] && enabled="false"
+	if [[ "${clear}" == "true" ]]; then windows_json='[]'; enabled="false"; fi
+	if [[ "${enabled}" == "true" && "${windows_json}" == "[]" ]]; then
+		/usr/bin/printf 'No windows are saved; add one with --window\n' >&2; return 1
+	fi
+
+	local block=""
+	if [[ "${windows_json}" != "[]" ]]; then
+		# Written the way the vendor writes it: single-quoted strings, keys sorted. The quote comes in as an argument so the
+		# jq program needs no escapes.
+		block=$(/usr/bin/jq -rn --argjson windows "${windows_json}" --arg enabled "${enabled}" --arg q "'" '
+			"[schedule]\nenabled = \($enabled)\n" + ($windows | map(
+				"\n[[schedule.windows]]\ndays = [ " + (.days | map($q + . + $q) | join(", ")) + " ]\nend = " + $q + .end + $q + "\nstart = " + $q + .start + $q + "\n"
+			) | join(""))') || return 1
+	fi
+
+	local candidate=""
+	candidate=$(/usr/bin/mktemp "${CONFIG_FILE}.schedule.XXXXXX") || return 1
+	# Drop any existing [schedule] / [[schedule.windows]] / [schedule.*] tables, keep every other line, then append the new block.
+	/usr/bin/awk '
+		/^[[:space:]]*\[\[?schedule(\.[A-Za-z0-9_."\047-]+)?\]\]?[[:space:]]*(#.*)?$/ { skip = 1; next }
+		/^[[:space:]]*\[/ { skip = 0 }
+		!skip { print }
+	' "${CONFIG_FILE}" > "${candidate}" || { /bin/rm -f "${candidate}"; return 1; }
+	/usr/bin/sed -i '' -e :a -e '/^[[:space:]]*$/{$d;N;ba' -e '}' "${candidate}" 2>/dev/null || true
+	if [[ -n "${block}" ]]; then { /usr/bin/printf '\n'; /usr/bin/printf '%s\n' "${block}"; } >> "${candidate}"; fi
+	if ! /usr/bin/grep -Eq '^[[:space:]]*\[backend\][[:space:]]*$' "${candidate}"; then
+		/bin/rm -f "${candidate}"; /usr/bin/printf 'Refusing to write a config without a [backend] section\n' >&2; return 1
+	fi
+	# The vendor's own parser has the last word. It exits non-zero on a bad time or a schedule it can't read.
+	if [[ -n "${block}" ]] && ! "${DARKBLOOM_BIN}" schedule --config "${candidate}" --show >/dev/null 2>"${candidate}.err"; then
+		/usr/bin/printf 'The provider rejected that schedule: %s\n' "$(/usr/bin/head -c 300 "${candidate}.err" | /usr/bin/tr '\n' ' ')" >&2
+		/bin/rm -f "${candidate}" "${candidate}.err"; return 1
+	fi
+	/bin/rm -f "${candidate}.err"
+	# A running provider keeps enforcing the schedule it loaded until it restarts: remember it (once per provider run) so the app can
+	# keep telling off-hours from a fault by those hours, not by the edit that is waiting for a restart.
+	if job_running "${PROVIDER_LABEL}" && [[ -r "${STATE_FILE}" ]]; then
+		local run_started="" have_started=""
+		run_started=$(/usr/bin/jq -r '.started_at // empty' "${STATE_FILE}" 2>/dev/null || true)
+		have_started=$(/usr/bin/jq -r '.started_at // empty' "${SCHEDULE_RUNNING_FILE}" 2>/dev/null || true)
+		if [[ -n "${run_started}" && "${have_started}" != "${run_started}" ]]; then
+			/usr/bin/jq -c --argjson started "${run_started}" '{started_at: $started, schedule: .}' <<< "${current}" > "${SCHEDULE_RUNNING_FILE}.tmp" 2>/dev/null \
+				&& /bin/mv "${SCHEDULE_RUNNING_FILE}.tmp" "${SCHEDULE_RUNNING_FILE}" 2>/dev/null || true
+		fi
+	fi
+	/bin/cp -p "${CONFIG_FILE}" "${CONFIG_FILE}.pre-schedule" 2>/dev/null || true
+	/usr/bin/install -m 600 "${candidate}" "${CONFIG_FILE}" || { /bin/rm -f "${candidate}"; return 1; }
+	/bin/rm -f "${candidate}"
+	/bin/mkdir -p "${SCHEDULE_SAVED_FILE:h}" 2>/dev/null || true
+	/bin/date +%s > "${SCHEDULE_SAVED_FILE}" 2>/dev/null || true
+	return 0
+}
+
+
+provider_state() {
+	local running="false"
+	local pid=""
+	local current=""
+	local warm_models='[]'
+	local configured_models='[]'
+	local launch_models='[]'
+	local configured_idle_timeout=""
+	local launch_idle_timeout=""
+	local profile_restart_required="false"
+	local configured_models_warm="false"
+	local ready_to_serve="false"
+	local pending_models='[]'
+	local load_error=""
+	local load_error_model=""
+	local last_capacity_event=""
+	local phase="stopped"
+	local state_message=""
+	local requests="0"
+	local tokens="0"
+	local prompt_tokens=""
+	local cached_tokens=""
+	local schedule_state='{"enabled":false,"windows":[],"saved_at":null,"restart_required":false}'
+	local started_at="0"
+	local written_at="0"
+	local age_secs="0"
+	local gpu_memory_active="0"
+	local gpu_memory_cache="0"
+	local total_memory="0"
+	local configured_count="0"
+	local warm_count="0"
+	local activity=""
+	local activity_age_secs=""
+	local activity_is_stale="false"
+	local activity_mtime=""
+	local action_needed="false"
+	local action_message=""
+	local watchdog_running="false"
+	local watchdog_pid=""
+	local trust_status=""
+	local trust_reason=""
+	local inference_active="false"
+	local process_cpu_percent="0"
+	local process_rss_mb="0"
+	local concurrency=""
+	local max_concurrency=""
+	local max_model_slots=""
+	local state_age_secs="0"
+	local process_metrics=""
+	local state_present="false"
+	local state_pid=""
+	local state_pid_matches="false"
+	local state_fresh="false"
+
+	if job_running "${PROVIDER_LABEL}"; then
+		running="true"
+	fi
+	if [[ "${running}" == "true" ]]; then
+		pid=$(job_pid "${PROVIDER_LABEL}")
+	fi
+	# One read of the state file, used only if it is a whole JSON object: the provider rewrites it, and during a restart it can be
+	# empty or half written for a moment, which used to make `status` fail (and every action that ends with it look failed).
+	local state_json=""
+	[[ -r "${STATE_FILE}" ]] && state_json=$(<"${STATE_FILE}")
+	if [[ -n "${state_json}" ]] && /usr/bin/jq -e 'type == "object"' <<< "${state_json}" >/dev/null 2>&1; then
+		state_present="true"
+		state_pid=$(/usr/bin/jq -r '.pid // empty' <<< "${state_json}" 2>/dev/null || /usr/bin/printf '')
+		current=$(/usr/bin/jq -r '.current_model // empty' <<< "${state_json}" 2>/dev/null || /usr/bin/printf '')
+		warm_models=$(/usr/bin/jq -c '.warm_models // []' <<< "${state_json}" 2>/dev/null || /usr/bin/printf '[]')
+		load_error=$(/usr/bin/jq -r '.last_model_load_error.message // empty' <<< "${state_json}" 2>/dev/null || /usr/bin/printf '')
+		load_error_model=$(/usr/bin/jq -r '.last_model_load_error.model // empty' <<< "${state_json}" 2>/dev/null || /usr/bin/printf '')
+		requests=$(/usr/bin/jq -r '.stats.requests_served // 0' <<< "${state_json}" 2>/dev/null || /usr/bin/printf '0')
+		tokens=$(/usr/bin/jq -r '.stats.tokens_generated // 0' <<< "${state_json}" 2>/dev/null || /usr/bin/printf '0')
+		# Requests are paid for the prompt as well as the reply, so the input-side counters are reported too (empty = unknown).
+		prompt_tokens=$(/usr/bin/jq -r '.stats.prompt_tokens_processed // empty' <<< "${state_json}" 2>/dev/null || /usr/bin/printf '')
+		cached_tokens=$(/usr/bin/jq -r '.stats.cached_input_tokens // empty' <<< "${state_json}" 2>/dev/null || /usr/bin/printf '')
+		started_at=$(/usr/bin/jq -r '.started_at // 0' <<< "${state_json}" 2>/dev/null || /usr/bin/printf '0')
+		written_at=$(/usr/bin/jq -r '.written_at // 0' <<< "${state_json}" 2>/dev/null || /usr/bin/printf '0')
+		gpu_memory_active=$(/usr/bin/jq -r '.capacity.gpu_memory_active_gb // 0' <<< "${state_json}" 2>/dev/null || /usr/bin/printf '0')
+		gpu_memory_cache=$(/usr/bin/jq -r '.capacity.gpu_memory_cache_gb // 0' <<< "${state_json}" 2>/dev/null || /usr/bin/printf '0')
+		total_memory=$(/usr/bin/jq -r '.capacity.total_memory_gb // 0' <<< "${state_json}" 2>/dev/null || /usr/bin/printf '0')
+		trust_status=$(/usr/bin/jq -r '.trust.status // empty' <<< "${state_json}" 2>/dev/null || /usr/bin/printf '')
+		trust_reason=$(/usr/bin/jq -r '.trust.reason // empty' <<< "${state_json}" 2>/dev/null || /usr/bin/printf '')
+		inference_active=$(/usr/bin/jq -r '.inference_active // false' <<< "${state_json}" 2>/dev/null || /usr/bin/printf 'false')
+		concurrency=$(/usr/bin/jq -r '.concurrency // .stats.concurrency // empty' <<< "${state_json}" 2>/dev/null || /usr/bin/printf '')
+	fi
+	if [[ "${running}" != "true" ]]; then
+		pid=""
+		current=""
+		warm_models='[]'
+	fi
+
+	configured_models=$(configured_models_json)
+	# A saved one-model profile can be waiting behind a running older process.
+	# Do not keep surfacing a former secondary model's failure once it is no
+	# longer selected by the saved profile.
+	if [[ -n "${load_error_model}" ]] && ! /usr/bin/printf '%s\n' "${configured_models}" | /usr/bin/jq -e --arg model "${load_error_model}" 'index($model) != null' >/dev/null 2>&1; then
+		load_error=""
+	fi
+	configured_idle_timeout=$(configured_idle_timeout_mins)
+	max_concurrency=$(configured_max_concurrency)
+	max_model_slots=$(configured_model_slots)
+	if [[ -z "${concurrency}" && "${inference_active}" != "true" ]]; then concurrency="0"; fi
+	if [[ "${running}" == "true" && -n "${pid}" ]]; then
+		launch_models=$(launch_models_json "${pid}")
+		if [[ "${launch_models}" != "[]" ]] && /usr/bin/jq -e -n \
+			--argjson configured "${configured_models}" \
+			--argjson launched "${launch_models}" \
+			'($configured | sort) != ($launched | sort)' >/dev/null; then
+			profile_restart_required="true"
+		fi
+		launch_idle_timeout=$(launch_idle_timeout_mins "${pid}")
+		if [[ -n "${configured_idle_timeout}" && -n "${launch_idle_timeout}" && "${configured_idle_timeout}" != "${launch_idle_timeout}" ]]; then
+			profile_restart_required="true"
+		fi
+	fi
+	pending_models=$(/usr/bin/jq -cn --argjson configured "${configured_models}" --argjson warm "${warm_models}" '$configured - $warm')
+	configured_count=$(/usr/bin/jq -r 'length' <<< "${configured_models}")
+	warm_count=$(/usr/bin/jq -r 'length' <<< "${warm_models}")
+	if [[ -n "${started_at}" && "${started_at}" != "0" ]]; then
+		age_secs=$(/usr/bin/awk -v now="$(/bin/date +%s)" -v started="${started_at}" 'BEGIN { age = now - started; if (age < 0) age = 0; printf "%d", age }')
+	fi
+	if [[ -n "${written_at}" && "${written_at}" != "0" ]]; then
+		state_age_secs=$(/usr/bin/awk -v now="$(/bin/date +%s)" -v written="${written_at}" 'BEGIN { age = now - written; if (age < 0) age = 0; printf "%d", age }')
+	fi
+	if [[ "${running}" == "true" && -n "${pid}" && -n "${state_pid}" && "${pid}" == "${state_pid}" ]]; then
+		state_pid_matches="true"
+	fi
+	if [[ "${state_present}" == "true" && "${written_at}" != "0" && ${state_age_secs} -le 10 ]]; then
+		state_fresh="true"
+	fi
+	if [[ "${state_pid_matches}" == "true" && "${state_fresh}" == "true" ]] && /usr/bin/jq -e -n \
+		--argjson configured "${configured_models}" --argjson warm "${warm_models}" \
+		'($configured - $warm | length) == 0' >/dev/null; then
+		configured_models_warm="true"
+	fi
+	if [[ "${configured_models_warm}" == "true" && "${trust_status}" == "online" ]]; then
+		ready_to_serve="true"
+	fi
+	if [[ "${running}" == "true" && -n "${pid}" ]]; then
+		process_metrics=$(/bin/ps -p "${pid}" -o %cpu=,rss= 2>/dev/null | /usr/bin/awk 'NR == 1 { printf "%s %s", $1, $2 }')
+		if [[ -n "${process_metrics}" ]]; then
+			process_cpu_percent="${process_metrics%% *}"
+			process_rss_mb=$(/usr/bin/awk -v rss="${process_metrics##* }" 'BEGIN { printf "%d", rss / 1024 }')
+		fi
+	fi
+	if job_running "${WATCHDOG_LABEL}"; then
+		watchdog_running="true"
+		watchdog_pid=$(job_pid "${WATCHDOG_LABEL}")
+	fi
+	schedule_state=$(schedule_state_json "${running}" "${started_at}") || schedule_state='{"enabled":false,"windows":[],"saved_at":null,"restart_required":false}'
+	last_capacity_event=$(recent_capacity_event)
+	activity=$(legacy_activity)
+	if [[ -r "${LOG_FILE}" ]]; then
+		activity_mtime=$(/usr/bin/stat -f '%m' "${LOG_FILE}" 2>/dev/null || /usr/bin/printf '')
+		if [[ -n "${activity_mtime}" ]]; then
+			activity_age_secs=$(/usr/bin/awk -v now="$(/bin/date +%s)" -v event="${activity_mtime}" 'BEGIN { age = now - event; if (age < 0) age = 0; printf "%d", age }')
+			if (( activity_age_secs > 15 )); then
+				activity_is_stale="true"
+			fi
+		fi
+	fi
+
+	if [[ "${running}" != "true" ]]; then
+		phase="stopped"
+		state_message="Provider is stopped"
+	elif [[ "${state_pid_matches}" != "true" ]]; then
+		phase="loading"
+		state_message="Waiting for a state report from the current provider process"
+	elif [[ "${state_fresh}" != "true" ]]; then
+		phase="stale"
+		state_message="Provider state has not refreshed recently"
+	# A failed *additional* model must not masquerade as a provider outage. The
+	# warm model remains eligible for routed traffic, while the failed model is
+	# retained as a pending-capacity result for the controller to explain.
+	elif [[ -n "${load_error}" && ${warm_count} -gt 0 && "${trust_status}" == "online" ]]; then
+		phase="partial"
+		state_message="${warm_count}/${configured_count} models warm; another model was not admitted: ${load_error}"
+	elif [[ -n "${load_error}" ]]; then
+		phase="error"
+		state_message="Model load error: ${load_error}"
+	elif (( configured_count == 0 )); then
+		phase="ready"
+		state_message="Provider online; no model filter reported"
+	elif [[ "${configured_models_warm}" == "true" && "${ready_to_serve}" != "true" ]]; then
+		phase="trust"
+		state_message="Configured model is warm, but coordinator trust is not online"
+	elif [[ "${ready_to_serve}" == "true" ]]; then
+		phase="ready"
+		state_message="${warm_count}/${configured_count} configured models warm"
+	elif (( age_secs < 600 )); then
+		phase="loading"
+		state_message="${warm_count}/${configured_count} models warm; loading remaining models"
+	else
+		phase="partial"
+		state_message="${warm_count}/${configured_count} models warm; remaining models not loaded"
+	fi
+	if [[ "${running}" == "true" && "${profile_restart_required}" == "true" ]]; then
+		if [[ "${configured_models_warm}" == "true" ]]; then
+			state_message="Configured model is warm; the saved profile applies on the next restart"
+		else
+			state_message="Saved model profile is queued for the next restart"
+		fi
+	fi
+
+	if [[ "${running}" != "true" ]]; then
+		action_message="Provider is stopped"
+	elif [[ "${phase}" == "error" ]]; then
+		action_needed="true"
+		action_message="Model loading reported an error; inspect the detail before retrying"
+	elif [[ "${phase}" == "degraded" ]]; then
+		action_message="No action needed; the remaining model was deferred by capacity"
+	elif [[ "${phase}" == "stale" ]]; then
+		action_needed="true"
+		action_message="Provider state is stale; wait for a fresh state report before restarting"
+	elif [[ "${phase}" == "trust" ]]; then
+		action_needed="true"
+		action_message="Keep the warm model resident while coordinator trust recovers"
+	elif [[ "${phase}" == "loading" && ${age_secs} -ge 600 ]]; then
+		action_needed="true"
+		action_message="Startup has exceeded 10 minutes without a warm model; consider restarting if unchanged"
+	elif [[ "${phase}" == "partial" ]]; then
+		if (( warm_count == 0 )); then
+			action_needed="true"
+			action_message="No model warmed; check capacity and readiness before retrying"
+		elif [[ "${trust_status}" == "online" ]]; then
+			action_message="A warm model is serving; the remaining configured model was not admitted"
+		else
+			action_needed="true"
+			action_message="One or more configured models are still unavailable; consider restarting if this is unexpected"
+		fi
+	else
+		action_message="No action needed"
+	fi
+	if [[ "${running}" == "true" && "${profile_restart_required}" == "true" && "${configured_models_warm}" != "true" ]]; then
+		action_needed="true"
+		action_message="Saved model selection is queued; restart when you are ready to apply it"
+	fi
+
+	if [[ "${1:-}" == "--json" ]]; then
+		/usr/bin/jq -cn \
+			--arg running "${running}" \
+			--arg pid "${pid}" \
+			--arg current "${current}" \
+			--arg load_error "${load_error}" \
+			--arg phase "${phase}" \
+			--arg state_message "${state_message}" \
+			--arg activity "${activity}" \
+			--arg activity_is_stale "${activity_is_stale}" \
+			--arg action_message "${action_message}" \
+			--arg profile_restart_required "${profile_restart_required}" \
+			--arg configured_models_warm "${configured_models_warm}" \
+			--arg ready_to_serve "${ready_to_serve}" \
+			--arg watchdog_running "${watchdog_running}" \
+			--arg watchdog_pid "${watchdog_pid}" \
+			--arg trust_status "${trust_status}" \
+			--arg trust_reason "${trust_reason}" \
+			--arg inference_active "${inference_active}" \
+			--arg process_cpu_percent "${process_cpu_percent}" \
+			--arg process_rss_mb "${process_rss_mb}" \
+			--arg concurrency "${concurrency}" \
+			--arg max_concurrency "${max_concurrency}" \
+			--arg max_model_slots "${max_model_slots}" \
+			--arg last_capacity_event "${last_capacity_event}" \
+			--arg started_at "${started_at}" \
+			--arg written_at "${written_at}" \
+			--arg state_present "${state_present}" \
+			--arg state_pid "${state_pid}" \
+			--arg state_pid_matches "${state_pid_matches}" \
+			--arg state_fresh "${state_fresh}" \
+			--arg requests "${requests}" \
+			--arg tokens "${tokens}" \
+			--arg prompt_tokens "${prompt_tokens}" \
+			--arg cached_tokens "${cached_tokens}" \
+			--argjson configured_models "${configured_models}" \
+			--argjson schedule "${schedule_state}" \
+			--argjson launch_models "${launch_models}" \
+			--arg configured_idle_timeout "${configured_idle_timeout}" \
+			--arg launch_idle_timeout "${launch_idle_timeout}" \
+			--argjson warm_models "${warm_models}" \
+			--argjson pending_models "${pending_models}" \
+			--argjson age_secs "${age_secs}" \
+			--argjson activity_age_secs "${activity_age_secs:-null}" \
+			--argjson state_age_secs "${state_age_secs}" \
+			--argjson action_needed "${action_needed}" \
+			--argjson gpu_memory_active_gb "${gpu_memory_active}" \
+			--argjson gpu_memory_cache_gb "${gpu_memory_cache}" \
+			--argjson total_memory_gb "${total_memory}" \
+			'{running: ($running == "true"), pid: ($pid | if . == "" then null else (tonumber? // null) end), phase: $phase, state_message: $state_message, activity: $activity, activity_age_secs: $activity_age_secs, activity_is_stale: ($activity_is_stale == "true"), action_needed: $action_needed, action_message: $action_message, configured_models: $configured_models, configured_models_warm: ($configured_models_warm == "true"), ready_to_serve: ($ready_to_serve == "true"), active_launch_models: $launch_models, idle_timeout: {saved_mins: ($configured_idle_timeout | tonumber? // null), active_mins: ($launch_idle_timeout | tonumber? // null)}, profile_restart_required: ($profile_restart_required == "true"), profile_restart_recommended: (($profile_restart_required == "true") and ($configured_models_warm != "true")), warm_models: $warm_models, pending_models: $pending_models, current_model: ($current | if . == "" then null else . end), inference_active: ($inference_active == "true"), last_model_load_error: ($load_error | if . == "" then null else . end), last_capacity_event: ($last_capacity_event | if . == "" then null else . end), started_at: ($started_at | tonumber? // null), written_at: ($written_at | tonumber? // null), age_secs: $age_secs, state_age_secs: $state_age_secs, state: {present: ($state_present == "true"), pid: ($state_pid | if . == "" then null else (tonumber? // null) end), pid_matches: ($state_pid_matches == "true"), fresh: ($state_fresh == "true")}, trust_status: ($trust_status | if . == "" then null else . end), trust_reason: ($trust_reason | if . == "" then null else . end), watchdog: {running: ($watchdog_running == "true"), pid: ($watchdog_pid | if . == "" then null else (tonumber? // null) end)}, process: {cpu_percent: ($process_cpu_percent | tonumber? // 0), rss_mb: ($process_rss_mb | tonumber? // 0)}, memory: {gpu_active_gb: $gpu_memory_active_gb, gpu_cache_gb: $gpu_memory_cache_gb, total_gb: $total_memory_gb}, requests_served: ($requests | tonumber? // null), tokens_generated: ($tokens | tonumber? // null), prompt_tokens: ($prompt_tokens | tonumber? // null), cached_input_tokens: ($cached_tokens | tonumber? // null), concurrency: ($concurrency | tonumber? // null), max_concurrency: ($max_concurrency | tonumber? // null), max_model_slots: ($max_model_slots | tonumber? // null), schedule: $schedule}'
+	else
+		if [[ "${running}" == "true" ]]; then
+			/usr/bin/printf 'running'
+		else
+			/usr/bin/printf 'stopped'
+		fi
+		if [[ -n "${current}" ]]; then
+			/usr/bin/printf ' | current=%s' "${current}"
+		fi
+		/usr/bin/printf ' | phase=%s | %s | activity=%s | action=%s | warm=%s | requests=%s | tokens=%s\n' "${phase}" "${state_message}" "${activity}" "${action_message}" "${warm_models}" "${requests}" "${tokens}"
+	fi
+}
+
+case "${1:-}" in
+	serve)
+		serve_provider
+		;;
+	start)
+		start_provider retry || exit $?
+		provider_state
+		;;
+	stop)
+		stop_provider || exit $?
+		provider_state
+		;;
+	restart)
+		stop_provider || exit $?
+		start_provider || exit $?
+		provider_state
+		;;
+	toggle)
+		if job_running "${PROVIDER_LABEL}"; then
+			stop_provider || exit $?
+		else
+			start_provider || exit $?
+		fi
+		provider_state
+		;;
+	switch)
+		switch_model "${2:-}" || exit $?
+		provider_state
+		;;
+	tune-select)
+		tune_select_width "${2:-}"
+		;;
+	wait-ready)
+		# Read-only: waits until the provider reports ready (exit 0), or gives up after N seconds (exit 1).
+		wait_for_ready_state 1 "${2:-120}" || exit 1
+		;;
+	admit-start)
+		# Read-only: would a cold start be admitted right now? (exit 0 yes, 1 no). Starts nothing.
+		admit_cold_start || exit $?
+		;;
+	set-limits)
+		shift
+		set_serving_limits "$@" || exit $?
+		provider_state
+		;;
+	schedule)
+		schedule_state_json "$(job_running "${PROVIDER_LABEL}" && /usr/bin/printf true || /usr/bin/printf false)" "$(/usr/bin/jq -r '.started_at // 0' "${STATE_FILE}" 2>/dev/null || /usr/bin/printf 0)"
+		;;
+	set-schedule)
+		shift
+		set_schedule "$@" || exit $?
+		provider_state
+		;;
+	parallel)
+		add_parallel_model "${2:-}" || exit $?
+		provider_state
+		;;
+	replace-secondary)
+		replace_secondary_model "${2:-}" || exit $?
+		provider_state
+		;;
+	admission)
+		admission_for_model "${2:-}" "${3:-}" || exit $?
+		;;
+	status)
+		provider_state "${2:-}"
+		;;
+	diagnose)
+		diagnose_provider "${2:-}"
+		;;
+	network)
+		network_snapshot "${2:-}"
+		;;
+	catalog)
+		catalog_snapshot "${2:-}"
+		;;
+	models)
+		local_models_snapshot "${2:-}"
+		;;
+	download)
+		download_model "${2:-}" || exit $?
+		;;
+	refresh-attestation)
+		refresh_attestation "${2:-}"
+		;;
+	drain)
+		drain_provider "${2:-120}" "${3:-}"
+		;;
+	tune)
+		tune_provider "${2:-}" "${3:-}" || exit $?
+		;;
+	update-check)
+		update_check "${2:-}"
+		;;
+	update-install)
+		update_install || exit $?
+		;;
+	*)
+		usage >&2
+		exit 2
+		;;
+esac

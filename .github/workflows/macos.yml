@@ -1,0 +1,25 @@
+name: macOS
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare sample configuration
+        run: cp config/provider.example.toml config/provider.toml
+      - name: Build the app bundle
+        run: ./build-menu-bar.sh
+      - name: Run Swift tests and controller checks
+        env:
+          DBLOOM_SKIP_GUI: "1"
+        run: ./scripts/test-contracts.sh
+      - name: Check startup with a simulated provider
+        run: ./scripts/test-memory-start.sh
