@@ -407,7 +407,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func launchNormal() {
-        let paths = AppPaths.resolve(preferredRoot: UserDefaults.standard.string(forKey: "controlRoot"))
+        let paths: AppPaths
+        do {
+            paths = try AppPaths.forLaunch(preferredRoot: UserDefaults.standard.string(forKey: "controlRoot"))
+        } catch {
+            let alert = NSAlert(error: error)
+            alert.messageText = "BloomBar couldn’t prepare its control folder."
+            alert.runModal()
+            NSApp.terminate(nil)
+            return
+        }
         guard let lock = SingleInstanceLock(directory: paths.supportDirectory) else { NSApp.terminate(nil); return }
         self.lock = lock
         let model = AppModel(paths: paths, service: WrapperProviderService(paths: paths), supportDirectory: paths.supportDirectory)

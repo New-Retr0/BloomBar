@@ -2,6 +2,7 @@
 # Build BloomBar.
 #
 #   ./build-menu-bar.sh             build a signed .app into ./build/   (touches nothing else)
+#   ./build-menu-bar.sh --distribution  include the standalone controller and default profiles
 #   ./build-menu-bar.sh --install   also replace "./app/BloomBar for Darkbloom.app" (the live bundle)
 #   ./build-menu-bar.sh --staging   build only a signed binary for the source watcher
 #
@@ -56,6 +57,14 @@ if [[ ! -f "${ROOT}/app/AppIcon.icns" ]]; then
 	/usr/bin/swift "${ROOT}/scripts/make-icon.swift" "${ROOT}/app/AppIcon.icns" >&2
 fi
 /usr/bin/install -m 644 "${ROOT}/app/AppIcon.icns" "${APP}/Contents/Resources/AppIcon.icns"
+if [[ "${MODE}" == "--distribution" ]]; then
+    RES="${APP}/Contents/Resources"
+    mkdir -p "$RES/Control"/{bin,config,profiles}
+    install -m 755 bin/darkbloom-provider "$RES/Control/bin/"
+    install -m 644 config/provider.example.toml "$RES/Control/config/provider.toml"
+    install -m 644 profiles/{gemma,oss,qwen}-session.toml "$RES/Control/profiles/"
+    install -m 644 LICENSE NOTICE.md "$RES/"
+fi
 /usr/bin/codesign --force --deep --sign - "${APP}" >/dev/null
 /usr/bin/printf '%s\n' "Built ${APP}"
 
