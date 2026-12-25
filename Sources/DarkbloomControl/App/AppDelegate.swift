@@ -12,6 +12,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     init(options: LaunchOptions) { self.options = options }
 
+    func applicationWillTerminate(_ notification: Notification) { model?.earnings.flushMetrics() }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         NSApp.mainMenu = Self.makeMainMenu()
@@ -232,11 +234,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             model.preferences.christmasSnow = true
             await settle(0.5)
-            let surface = button.subviews.compactMap { $0 as? SnowSurface }.first
-            check("snow draws on a click-through surface", !SnowSurface.supported || (surface != nil && surface?.hitTest(.zero) == nil))
+            check("holiday animations leave the icon clear", !button.subviews.contains { $0 is SnowSurface })
             model.preferences.christmasSnow = false
-            await settle(0.2)
-            check("turning snow off removes the Metal view", !button.subviews.contains { $0 is SnowSurface })
         }
         let before = est.modelID
         if let other = ranked.first(where: { $0.modelID != before })?.modelID {

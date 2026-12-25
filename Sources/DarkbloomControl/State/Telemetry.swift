@@ -16,6 +16,8 @@ final class Telemetry: ObservableObject {
         gpu = demo ? GPUReading(cores: 20, utilization: 68, renderer: 64, tiler: 12) : Self.missing
     }
 
+    deinit { task?.cancel() }
+
     /// Sampling the status item must never keep the hidden Metal ring animating.
     func setVisible(_ value: Bool, menuBarGPU: Bool) {
         if visible != value { visible = value }
@@ -27,17 +29,22 @@ final class Telemetry: ObservableObject {
             return
         }
         guard task == nil else { return }
-        task = Task { [weak self] in
+        // A single utility task owns the sampling loop. Only publish on the main actor.
+        task = Task.detached(priority: .utility) { [weak self] in
             while !Task.isCancelled {
-                let sample = await Task.detached(priority: .utility) { GPUReading.read() }.value
-                guard !Task.isCancelled, let self else { return }
-                if sample != self.gpu { self.gpu = sample }
+                let sample = GPUReading.read()
                 let info = ProcessInfo.processInfo
-                if self.thermal != info.thermalState { self.thermal = info.thermalState }
-                if self.lowPower != info.isLowPowerModeEnabled { self.lowPower = info.isLowPowerModeEnabled }
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                await self?.publish(sample, thermal: info.thermalState, lowPower: info.isLowPowerModeEnabled)
+                try? await Task.sleep(for: .seconds(1), tolerance: .milliseconds(50))
             }
         }
+    }
+
+    private func publish(_ sample: GPUReading, thermal: ProcessInfo.ThermalState, lowPower: Bool) {
+        guard !Task.isCancelled else { return }
+        if sample != gpu { gpu = sample }
+        if self.thermal != thermal { self.thermal = thermal }
+        if self.lowPower != lowPower { self.lowPower = lowPower }
     }
 
     var thermalLabel: String {

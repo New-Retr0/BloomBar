@@ -234,6 +234,8 @@ private struct BreakdownCard: View {
         let peak = max(shown.compactMap(\.upperPerDay).max() ?? 0, shown.compactMap(\.typicalPerDay).max() ?? 0, 0.000_001)
         let chip = shortChip(est.chip)
         let tied = est.tiedForFirst
+        let leader = est.leader?.modelID
+        let unranked = est.withoutData.count
         Card {
             VStack(alignment: .leading, spacing: Theme.Space.s) {
                 Caption("Request estimates · \(chip)")
@@ -244,15 +246,15 @@ private struct BreakdownCard: View {
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                 }
                 ForEach(shown) { row in
-                    ModelRowButton(est: est, row: row, peak: peak, isLeader: est.leader?.modelID == row.modelID,
+                    ModelRowButton(est: est, row: row, peak: peak, isLeader: leader == row.modelID,
                                    isTied: tied.count > 1 && tied.contains { $0.modelID == row.modelID })
                 }
                 if tied.count > 1 {
                     Note(icon: "equal.circle", tone: .neutral,
                          text: "\(tied.count) models are within a few cents a day of each other for \(chip). Which one you run barely changes the total — the base reward is the larger part.")
                 }
-                if !est.withoutData.isEmpty {
-                    Text("\(est.withoutData.count) more could run here, but no \(chip) machine earned from them, so there's nothing to compare.")
+                if unranked > 0 {
+                    Text("\(unranked) more could run here, but no \(chip) machine earned from them, so there's nothing to compare.")
                         .font(.system(size: 11)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
                 }
                 Text("Small samples vary. Selecting a model here only changes the estimate.")
@@ -433,11 +435,17 @@ private struct DayRow: View {
         }
         .accessibilityElement(children: .combine)
     }
+    private static let dayParser: DateFormatter = {
+        let parser = DateFormatter()
+        parser.calendar = .autoupdatingCurrent
+        parser.timeZone = .autoupdatingCurrent
+        parser.dateFormat = "yyyy-MM-dd"
+        return parser
+    }()
+
     private var label: String {
-        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"
-        guard let date = f.date(from: day.day) else { return day.day }
-        let out = DateFormatter(); out.dateFormat = "EEE"
-        return out.string(from: date)
+        guard let date = Self.dayParser.date(from: day.day) else { return day.day }
+        return date.formatted(.dateTime.weekday(.abbreviated))
     }
 }
 
@@ -450,7 +458,8 @@ private struct LeagueCard: View {
     var body: some View {
         let rows = est.league
         let top = Array(rows.prefix(limit))
-        let shown = top + (est.rank.map { r in (r > limit && r <= rows.count) ? [rows[r - 1]] : [] } ?? [])
+        let rank = rows.firstIndex { $0.chip == est.chip }.map { $0 + 1 }
+        let shown = top + (rank.map { r in (r > limit && r <= rows.count) ? [rows[r - 1]] : [] } ?? [])
         let peak = max(rows.map(\.medianUSDPerDay).max() ?? 0, 0.000_001)
         Card {
             VStack(alignment: .leading, spacing: Theme.Space.s) {

@@ -217,14 +217,20 @@ public struct NetworkSnapshot: Codable, Equatable, Sendable {
 /// log lines.
 public enum JSONText {
     public static func extract(_ output: String) -> Data? {
-        let objectStart = output.firstIndex(of: "{")
-        let arrayStart = output.firstIndex(of: "[")
-        if let arrayStart, objectStart == nil || arrayStart < objectStart!,
-           let end = output.lastIndex(of: "]"), arrayStart <= end {
-            return String(output[arrayStart...end]).data(using: .utf8)
+        // ASCII delimiters cannot occur inside a multibyte UTF-8 sequence. Stop at the first
+        // opening delimiter and copy only the payload, without an intermediate String.
+        let bytes = output.utf8
+        let object = UInt8(ascii: "{"), array = UInt8(ascii: "[")
+        guard let start = bytes.firstIndex(where: { $0 == object || $0 == array }) else { return nil }
+        let payload = bytes[start...]
+        if bytes[start] == array, let end = payload.lastIndex(of: UInt8(ascii: "]")),
+           !payload[end...].contains(UInt8(ascii: "}")) {
+            return Data(payload[...end])
         }
-        guard let objectStart, let end = output.lastIndex(of: "}"), objectStart <= end else { return nil }
-        return String(output[objectStart...end]).data(using: .utf8)
+        // An unmatched '[' in a log prefix can precede a valid object.
+        guard let begin = payload.firstIndex(of: object),
+              let end = payload[begin...].lastIndex(of: UInt8(ascii: "}")) else { return nil }
+        return Data(payload[begin...end])
     }
 
     public static func object(_ output: String) -> Any? {

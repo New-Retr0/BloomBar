@@ -3,8 +3,15 @@ import DarkbloomKit
 
 /// The Details window: a sidebar of sections, one focused view per section.
 struct DetailsView: View {
-    @ObservedObject var model: AppModel
+    let model: AppModel
+    @ObservedObject private var preferences: Preferences
     @ObservedObject var router: DetailsRouter
+
+    init(model: AppModel, router: DetailsRouter) {
+        self.model = model
+        self.router = router
+        self.preferences = model.preferences
+    }
 
     var body: some View {
         NavigationSplitView {
@@ -16,14 +23,7 @@ struct DetailsView: View {
             .listStyle(.sidebar)
             .navigationSplitViewColumnWidth(min: 170, ideal: 192, max: 230)
             .safeAreaInset(edge: .bottom) {
-                HStack(spacing: 9) {
-                    StatusDot(tone: model.health.tone, size: 7)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(model.health.title).font(.callout.weight(.medium)).lineLimit(1).help(model.health.title)
-                        Text(model.earnings.machine.chip).font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                }.padding(18)
+                SidebarStatus(model: model)
             }
         } detail: {
             Group {
@@ -41,7 +41,7 @@ struct DetailsView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .frame(minWidth: 760, minHeight: 510)
-        .christmasSnow(model.preferences.christmasSnow)
+        .christmasSnow(preferences.christmasSnow)
         .onChange(of: router.selection) { model.lastWindowSection = $0 }
     }
 
@@ -49,6 +49,22 @@ struct DetailsView: View {
         ForEach(sections) { section in
             Label(section.title, systemImage: section.symbol).tag(section)
         }
+    }
+}
+
+private struct SidebarStatus: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        let health = model.health
+        HStack(spacing: 9) {
+            StatusDot(tone: health.tone, size: 7)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(health.title).font(.callout.weight(.medium)).lineLimit(1).help(health.title)
+                Text(model.earnings.machine.chip).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+        }.padding(18)
     }
 }
 

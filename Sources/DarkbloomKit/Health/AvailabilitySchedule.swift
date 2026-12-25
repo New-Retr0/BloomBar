@@ -160,18 +160,28 @@ public struct AvailabilitySchedule: Codable, Equatable, Sendable {
     /// it runs.
     public func isOpen(at date: Date, calendar: Calendar = .current) -> Bool {
         guard enabled else { return true }
-        let now = Self.minuteOfWeek(date, calendar)
-        return intervals.contains { (now - $0.start + Self.minutesPerWeek) % Self.minutesPerWeek < $0.length }
+        return Self.contains(date, calendar: calendar, spans: intervals)
+    }
+
+    private static func contains(_ date: Date, calendar: Calendar, spans: [(start: Int, length: Int)]) -> Bool {
+        let now = minuteOfWeek(date, calendar)
+        return spans.contains { (now - $0.start + minutesPerWeek) % minutesPerWeek < $0.length }
     }
 
     /// The next time the provider goes from closed to open or open to closed, and which it is. Nil when the schedule is off or
     /// never changes (windows covering the whole week, or none).
     public func nextTransition(after date: Date, calendar: Calendar = .current) -> (opens: Bool, at: Date)? {
-        guard enabled, !intervals.isEmpty else { return nil }
-        let current = isOpen(at: date, calendar: calendar)
+        guard enabled else { return nil }
+        // All candidate checks share the same windows, including across daylight-saving changes.
+        let spans = intervals
+        guard !spans.isEmpty else { return nil }
+        func open(_ instant: Date) -> Bool {
+            Self.contains(instant, calendar: calendar, spans: spans)
+        }
+        let current = open(date)
         // Every boundary is a window start or end on some day; test each one's next occurrence and keep the earliest that flips the state.
         var candidates: Set<Int> = []
-        for i in intervals { candidates.insert(i.start); candidates.insert((i.start + i.length) % Self.minutesPerWeek) }
+        for i in spans { candidates.insert(i.start); candidates.insert((i.start + i.length) % Self.minutesPerWeek) }
         var best: (opens: Bool, at: Date)?
         for minute in candidates {
             let day = ScheduleDay(rawValue: minute / 1440) ?? .mon
@@ -180,9 +190,9 @@ public struct AvailabilitySchedule: Codable, Equatable, Sendable {
             parts.hour = minute % 1440 / 60
             parts.minute = minute % 60
             guard let when = calendar.nextDate(after: date, matching: parts, matchingPolicy: .nextTime) else { continue }
-            let opens = isOpen(at: when.addingTimeInterval(1), calendar: calendar)
-            let before = isOpen(at: when.addingTimeInterval(-1), calendar: calendar)
-            guard opens != before, opens != current, best == nil || when < best!.at else { continue }
+            if let best, when >= best.at { continue }
+            let opens = open(when.addingTimeInterval(1))
+            guard opens != current, opens != open(when.addingTimeInterval(-1)) else { continue }
             best = (opens, when)
         }
         return best
@@ -196,9 +206,16 @@ public struct AvailabilitySchedule: Codable, Equatable, Sendable {
     /// Hours a week the provider is open (overlapping windows counted once).
     public var hoursPerWeek: Double {
         guard enabled else { return 7 * 24 }
-        var open = [Bool](repeating: false, count: Self.minutesPerWeek)
-        for i in intervals { for m in 0..<i.length { open[(i.start + m) % Self.minutesPerWeek] = true } }
-        return Double(open.lazy.filter { $0 }.count) / 60
+        // Union whole ranges instead of rebuilding and scanning a 10,080-minute bitmap on each edit.
+        var open = IndexSet()
+        for i in intervals {
+            let end = i.start + i.length
+            open.insert(integersIn: i.start..<min(end, Self.minutesPerWeek))
+            if end > Self.minutesPerWeek {
+                open.insert(integersIn: 0..<(end - Self.minutesPerWeek))
+            }
+        }
+        return Double(open.count) / 60
     }
     /// Average open hours per day, the figure the Estimator's hours slider takes.
     public var hoursPerDay: Double { hoursPerWeek / 7 }

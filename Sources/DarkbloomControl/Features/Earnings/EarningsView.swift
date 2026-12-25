@@ -30,15 +30,17 @@ struct EarningsView: View {
 
     // Inline: the three windows, the chart, and only *your* model's rate (the feed has ~17 models).
     @ViewBuilder private var compactBody: some View {
+        let day = earnings.day
+        let hour = earnings.hour
         HStack(spacing: Theme.Space.s) {
             WindowCard(title: "1 min", window: earnings.minute, compact: true)
-            WindowCard(title: "1 hour", window: earnings.hour, compact: true)
-            WindowCard(title: "24 hours", window: earnings.day, compact: true)
+            WindowCard(title: "1 hour", window: hour, compact: true)
+            WindowCard(title: "24 hours", window: day, compact: true)
         }
         Card {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                HStack { Caption(earnings.day.usd == nil ? "Hourly tokens" : "Hourly estimate"); Spacer(); rateSummary }
-                BarChart(buckets: earnings.buckets, priced: earnings.day.usd != nil).frame(height: 70)
+                HStack { Caption(day.usd == nil ? "Hourly tokens" : "Hourly estimate"); Spacer(); rateSummary(hour) }
+                BarChart(buckets: earnings.buckets, priced: day.usd != nil).equatable().frame(height: 70)
             }
         }
         yourRate
@@ -66,20 +68,22 @@ struct EarningsView: View {
     }
 
     @ViewBuilder private var fullBody: some View {
+        let day = earnings.day
+        let hour = earnings.hour
         Group {
             HStack(spacing: Theme.Space.m) {
                 WindowCard(title: "Last minute", window: earnings.minute)
-                WindowCard(title: "Last hour", window: earnings.hour)
-                WindowCard(title: "Last 24 hours", window: earnings.day)
+                WindowCard(title: "Last hour", window: hour)
+                WindowCard(title: "Last 24 hours", window: day)
             }
             Card {
                 VStack(alignment: .leading, spacing: Theme.Space.s) {
                     HStack {
-                        Caption(earnings.day.usd == nil ? "Hourly tokens" : "Hourly estimate")
+                        Caption(day.usd == nil ? "Hourly tokens" : "Hourly estimate")
                         Spacer()
-                        rateSummary
+                        rateSummary(hour)
                     }
-                    BarChart(buckets: earnings.buckets, priced: earnings.day.usd != nil).frame(height: 90)
+                    BarChart(buckets: earnings.buckets, priced: day.usd != nil).equatable().frame(height: 90)
                 }
             }
             baseRewardLine
@@ -118,8 +122,7 @@ struct EarningsView: View {
         }
     }
 
-    private var rateSummary: some View {
-        let hour = earnings.hour
+    private func rateSummary(_ hour: EarningsWindow) -> some View {
         let fallback = hour.tokensPerSecond.map { Fmt.rate($0) } ?? "No rate yet"
         return Text(hour.usdPerHour.map { Fmt.usd($0) + "/hr measured" } ?? fallback)
             .font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
@@ -204,7 +207,7 @@ private struct PricingTable: View {
     }
 }
 
-struct BarChart: View {
+struct BarChart: View, Equatable {
     let buckets: [EarningsBucket]
     let priced: Bool
 

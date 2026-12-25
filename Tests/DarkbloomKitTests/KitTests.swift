@@ -960,6 +960,22 @@ final class InfrastructureTests: XCTestCase {
         XCTAssertTrue(result.output.contains("out") && result.output.contains("err"))
     }
 
+    func testExtractProviderJSONWithUnicodeAndLogNoise() {
+        let data = #"{"name":"雪","models":[1,2]}"#
+        XCTAssertEqual(JSONText.extract("⚙︎ starting " + data + " done"), Data(data.utf8))
+        XCTAssertEqual(JSONText.extract("[warning " + data), Data(data.utf8))
+        XCTAssertEqual(JSONText.extract("start [" + data + "] done"), Data(("[" + data + "]").utf8))
+        XCTAssertNil(JSONText.extract("missing {"))
+    }
+
+    func testClosedPipeDoesNotEndSupervisionOrLoseTheExitCode() async {
+        let result = await ProcessRunner(maxOutputBytes: 3).run(executable: URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", "printf abcdef; exec 1>&- 2>&-; sleep 0.1; exit 7"], timeout: 5)
+        XCTAssertEqual(result.output, "abc\n[output truncated]")
+        XCTAssertEqual(result.exitCode, 7)
+        XCTAssertFalse(result.timedOut)
+    }
+
     func testProcessRunnerCapturesOutputAndExitCode() async {
         let result = await ProcessRunner().run(executable: URL(fileURLWithPath: "/bin/sh"),
                                                arguments: ["-c", "echo hello; exit 3"], timeout: 5)
@@ -1020,7 +1036,8 @@ final class InfrastructureTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: dir) }
         let store = MetricsStore(directory: dir)
         store.append(PerformanceSample(timestamp: Date().addingTimeInterval(-25 * 3600), tokens: 1))   // expired
-        store.append(PerformanceSample(timestamp: Date(), tokens: 2))
+        store.enqueue(PerformanceSample(timestamp: Date(), tokens: 2))
+        store.flush()
         let reopened = MetricsStore(directory: dir)
         XCTAssertEqual(reopened.samples().map(\.tokens), [2])
         let attrs = try FileManager.default.attributesOfItem(atPath: reopened.metricsURL.path)

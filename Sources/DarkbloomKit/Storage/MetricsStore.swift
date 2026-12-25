@@ -38,21 +38,31 @@ public final class MetricsStore: @unchecked Sendable {
         }
     }
 
+    /// The same serial queue orders samples, compaction, reads and deletes.
+    /// Live polls can enqueue disk work without blocking the main actor.
+    public func enqueue(_ sample: PerformanceSample) {
+        queue.async { [self] in appendOnQueue(sample) }
+    }
+
+    public func flush() { queue.sync {} }
+
     public func append(_ sample: PerformanceSample) {
-        queue.sync {
-            cache.append(sample)
-            guard let data = try? encoder.encode(sample) else { return }
-            var line = data; line.append(0x0A)
-            ensureDirectory()
-            if !fm.fileExists(atPath: metricsURL.path) {
-                fm.createFile(atPath: metricsURL.path, contents: line, attributes: [.posixPermissions: 0o600])
-            } else if let handle = try? FileHandle(forWritingTo: metricsURL) {
-                _ = try? handle.seekToEnd()
-                try? handle.write(contentsOf: line)
-                try? handle.close()
-            }
-            if Date().timeIntervalSince(lastCompaction) > 3600 { compact() }
+        queue.sync { appendOnQueue(sample) }
+    }
+
+    private func appendOnQueue(_ sample: PerformanceSample) {
+        cache.append(sample)
+        guard let data = try? encoder.encode(sample) else { return }
+        var line = data; line.append(0x0A)
+        ensureDirectory()
+        if !fm.fileExists(atPath: metricsURL.path) {
+            fm.createFile(atPath: metricsURL.path, contents: line, attributes: [.posixPermissions: 0o600])
+        } else if let handle = try? FileHandle(forWritingTo: metricsURL) {
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: line)
+            try? handle.close()
         }
+        if Date().timeIntervalSince(lastCompaction) > 3600 { compact() }
     }
 
     // MARK: Small JSON documents (catalog cache, pricing, tuning profiles…)

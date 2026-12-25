@@ -5,22 +5,22 @@ import DarkbloomKit
 /// Never an account balance, and never persisted beyond 24 hours.
 @MainActor
 final class EarningsStore: ObservableObject {
-    @Published private(set) var pricing: PublicPricing?
-    @Published private(set) var network: NetworkSnapshot?
+    @Published private(set) var pricing: PublicPricing? { didSet { comparisonRevision &+= 1 } }
+    @Published private(set) var network: NetworkSnapshot? { didSet { comparisonRevision &+= 1 } }
     @Published private(set) var networkError: String?
     @Published private(set) var isFetching = false
-    /// Bumped on every recorded poll so views re-derive windows and buckets.
+    /// Public comparison inputs change independently of local usage and slider changes.
+    private(set) var comparisonRevision = 0
+    /// One publication per poll covers both the ledger and daily usage.
     @Published private(set) var revision = 0
 
     /// The public per-chip earnings block (last good copy is kept on disk so the page isn't empty at launch).
-    @Published private(set) var peer: PeerEarnings?
-    @Published private(set) var peerHistory: [PeerDay] = []
+    @Published private(set) var peer: PeerEarnings? { didSet { comparisonRevision &+= 1 } }
+    @Published private(set) var peerHistory: [PeerDay] = [] { didSet { comparisonRevision &+= 1 } }
     /// Per-model supply and demand (loaded vs busy machines, unmet demand), last good copy kept on disk.
-    @Published private(set) var economics: NetworkEconomics?
-    /// Bumped when tracked usage changes, so views re-read hours and daily revenue.
-    @Published private(set) var usageRevision = 0
+    @Published private(set) var economics: NetworkEconomics? { didSet { comparisonRevision &+= 1 } }
 
-    let ledger = EarningsLedger()
+    private let ledger = EarningsLedger()
     let usage: UsageTracker
     let machine: MachineInfo
     private let service: ProviderService
@@ -43,6 +43,8 @@ final class EarningsStore: ObservableObject {
         ledger.restore(from: metrics.samples())
     }
 
+    func flushMetrics() { metrics.flush() }
+
     func record(_ snapshot: ProviderSnapshot, at date: Date = Date()) {
         let delta = ledger.record(requests: snapshot.requestsServed, tokens: snapshot.tokensGenerated,
                                   promptTokens: snapshot.promptTokens, cachedTokens: snapshot.cachedInputTokens,
@@ -58,9 +60,8 @@ final class EarningsStore: ObservableObject {
         usage.record(.init(online: snapshot.running && snapshot.readyToServe, serving: snapshot.running && snapshot.inferenceActive,
                            tokenDelta: counted ? delta.tokens : 0, requestDelta: counted ? delta.requests : 0,
                            usd: usd, includesPrompt: includesPrompt), at: date)
-        usageRevision &+= 1
         saveUsageIfDue(now: date)
-        metrics.append(PerformanceSample(timestamp: date, modelID: snapshot.displayModel,
+        metrics.enqueue(PerformanceSample(timestamp: date, modelID: snapshot.displayModel,
                                          requests: snapshot.requestsServed, tokens: snapshot.tokensGenerated,
                                          promptTokens: snapshot.promptTokens, cachedTokens: snapshot.cachedInputTokens,
                                          concurrency: snapshot.concurrency, gpuMemoryGB: snapshot.memory.gpuActiveGB,
@@ -112,7 +113,7 @@ final class EarningsStore: ObservableObject {
         metrics.delete(named: "peer-history.json")
         usage.reset()
         peerHistory = []
-        usageRevision &+= 1
+        revision &+= 1
     }
 
     /// Demo mode only: ~two weeks of tracked days and saved peer snapshots, so the Estimator has shape.
@@ -150,7 +151,7 @@ final class EarningsStore: ObservableObject {
         }
         usage.load(days: days)
         peerHistory = peerDays
-        usageRevision &+= 1
+        revision &+= 1
     }
 
     var minute: EarningsWindow { _ = revision; return ledger.window(60, pricing: pricing) }

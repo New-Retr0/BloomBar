@@ -113,7 +113,8 @@ public final class UsageTracker {
         lock.lock(); defer { lock.unlock() }
         return (0..<count).reversed().compactMap { offset in
             calendar.date(byAdding: .day, value: -offset, to: now).map { date in
-                days.first { $0.day == key(for: date) } ?? DailyUsage(day: key(for: date))
+                let day = key(for: date)
+                return days.first { $0.day == day } ?? DailyUsage(day: day)
             }
         }
     }

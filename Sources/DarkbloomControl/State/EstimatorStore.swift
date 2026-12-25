@@ -50,8 +50,10 @@ final class EstimatorStore: ObservableObject {
 
     /// "Match my schedule": put the slider back on the schedule's hours (or 24 when there isn't one) and follow it again.
     func applyScheduleHours() {
+        let hours = min(24, max(1, scheduleHoursPerDay ?? 24))
+        guard hoursPerDay != hours || !hoursFollowSchedule else { return }
         syncingHours = true
-        hoursPerDay = min(24, max(1, scheduleHoursPerDay ?? 24))
+        hoursPerDay = hours
         syncingHours = false
         hoursFollowSchedule = true
     }
@@ -111,11 +113,25 @@ final class EstimatorStore: ObservableObject {
         return ids.filter { id in fits.contains(id) || models.entries.first(where: { $0.id == id }) == nil }
     }
 
+    // Keep just the current ranking. Neither the hours slider nor a model selection changes it.
+    private struct ComparisonKey: Equatable {
+        let revision: Int
+        let chip: String
+        let memoryGB: Double
+        let entries: [ModelCatalogEntry]
+    }
+    private var ranking: (key: ComparisonKey, rows: [ModelComparisonRow])?
+
     var comparison: [ModelComparisonRow] {
         guard let peer else { return [] }
+        let key = ComparisonKey(revision: earnings.comparisonRevision, chip: chip, memoryGB: memoryGB,
+                                entries: models.entries)
+        if let ranking, ranking.key == key { return ranking.rows }
         let bottlenecks = Set((earnings.network?.models ?? []).filter { $0.bottleneck == true }.map(\.id))
-        return ModelComparison.rows(peer: peer, chip: chip, pricing: earnings.pricing, bottlenecks: bottlenecks,
-                                    candidates: candidates, economics: economics, history: earnings.peerHistory)
+        let rows = ModelComparison.rows(peer: peer, chip: chip, pricing: earnings.pricing, bottlenecks: bottlenecks,
+                                        candidates: candidates, economics: economics, history: earnings.peerHistory)
+        ranking = (key, rows)
+        return rows
     }
     var rankedWithData: [ModelComparisonRow] { comparison.filter { $0.usage != nil } }
     var withoutData: [ModelComparisonRow] { comparison.filter { $0.usage == nil } }
@@ -138,8 +154,8 @@ final class EstimatorStore: ObservableObject {
     /// are tracked. Only for this Mac and the model it has been serving: a rate earned on one model says nothing about another.
     var measuredRate: (usdPerHour: Double, hours: Double)? {
         guard isThisMac, let displayed = provider.snapshot.displayModel, displayed == modelID else { return nil }
-        _ = earnings.usageRevision
-        return earnings.usage.measuredRate(minimumHours: Self.minimumMeasuredHours)
+        guard let rate = history.rate, rate.hours >= Self.minimumMeasuredHours else { return nil }
+        return rate
     }
 
     /// The request earnings the estimate uses: this Mac's own measured rate when there is one, else the peer median.
@@ -153,8 +169,10 @@ final class EstimatorStore: ObservableObject {
 
     /// Base + usage at the chosen hours. Nil only when there is neither a base reward nor any usage data to show.
     var estimate: RevenueEstimate? {
-        guard baseMonthlyFull > 0 || usage != nil else { return nil }
-        return RevenueEstimate(baseMonthlyUSD: baseMonthlyFull, usage: usage, hoursPerDay: hoursPerDay)
+        let base = baseMonthlyFull
+        let requests = usage
+        guard base > 0 || requests != nil else { return nil }
+        return RevenueEstimate(baseMonthlyUSD: base, usage: requests, hoursPerDay: hoursPerDay)
     }
 
     func estimate(for row: ModelComparisonRow) -> RevenueEstimate {
@@ -169,9 +187,28 @@ final class EstimatorStore: ObservableObject {
 
     // MARK: This Mac, tracked
 
-    var tracked: [DailyUsage] { _ = earnings.usageRevision; return earnings.usage.recent(7) }
+    // The seven-day chart and fourteen-day rate depend on local days, not on hours or chip selection.
+    private struct History {
+        let revision: Int
+        let day: String
+        let tracked: [DailyUsage]
+        let rate: (usdPerHour: Double, hours: Double)?
+    }
+    private var cachedHistory: History?
+    private var history: History {
+        let now = Date()
+        let day = earnings.usage.key(for: now)
+        if let cachedHistory, cachedHistory.revision == earnings.revision, cachedHistory.day == day {
+            return cachedHistory
+        }
+        let result = History(revision: earnings.revision, day: day, tracked: earnings.usage.recent(7, now: now),
+                             rate: earnings.usage.measuredRate(now: now))
+        cachedHistory = result
+        return result
+    }
+    var tracked: [DailyUsage] { history.tracked }
     var hasTrackedActivity: Bool { tracked.contains { $0.hasActivity } }
-    var trackedUsdPerOnlineHour: Double? { _ = earnings.usageRevision; return earnings.usage.usdPerOnlineHour() }
+    var trackedUsdPerOnlineHour: Double? { history.rate?.usdPerHour }
     /// Tracked days from before prompt tokens were priced: they counted replies only, so they read low.
     var trackedHasRepliesOnlyDays: Bool { tracked.contains { $0.hasActivity && $0.fullPricedSeconds == nil } }
     var trackedProjection: RevenueProjection? {

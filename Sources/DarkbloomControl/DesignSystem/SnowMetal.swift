@@ -40,17 +40,15 @@ private final class SnowPipeline {
     vertex Flake snowVertex(uint vertexID [[vertex_id]], uint id [[instance_id]],
                             constant float4 &u [[buffer(0)]]) {
         float2 size = max(u.xy, float2(1.0));
-        bool icon = size.y < 42.;
         float seed = float(id) + 12.;
         float t = u.z;
         float depth = hashSnow(seed);
-        float speed = icon ? 4. + 4.*depth : 14. + 25.*depth;
+        float speed = 14. + 25.*depth;
         float y = fract(hashSnow(seed+143.) + t*speed/(size.y+14.))*(size.y+14.)-7.;
         float drift = sin(t * .68 + seed) + .5*sin(.33*t + y*.025 + seed);
-        float x = icon ? (id%2 == 0 ? 3. : size.x-3.) + drift :
-            fract(hashSnow(seed+72.) + (drift*(4.+8.*depth)+t*2.)/size.x)*size.x;
-        float crystal = (!icon && id%9==1) ? 1. : 0.;
-        float radius = icon ? .85+depth*.45 : mix(.8+depth*1.35, 4.+depth*2., crystal);
+        float x = fract(hashSnow(seed+72.) + (drift*(4.+8.*depth)+t*2.)/size.x)*size.x;
+        float crystal = (id%9==1) ? 1. : 0.;
+        float radius = mix(.8+depth*1.35, 4.+depth*2., crystal);
         float2 q = float2(vertexID & 1, vertexID >> 1) * 2. - 1.;
         float a = t*.25 + seed;
         Flake out;
@@ -59,7 +57,7 @@ private final class SnowPipeline {
         out.position = float4(p.x*2.-1., 1.-p.y*2., 0., 1.);
         float edge = 1. - smoothstep(0., .22, min(p.x,1.-p.x));
         float weight = max(edge, 1.-smoothstep(.0,.32,p.y));
-        float opacity = icon ? .8 : (.13+.43*weight)*(.55+.45*depth);
+        float opacity = (.13+.43*weight)*(.55+.45*depth);
         out.color = float4(mix(float3(.22,.54,.83),float3(.88,.96,1.),u.w), opacity);
         out.crystal = crystal;
         return out;
@@ -80,19 +78,14 @@ private final class SnowPipeline {
     """
 }
 
-final class SnowSurface: MTKView {
-    private let icon: Bool
+final class SnowSurface: AdaptiveMetalView {
     private let start = CACurrentMediaTime()
     private var dark = false
     static var supported: Bool { SnowPipeline.shared != nil }
 
-    init(icon: Bool) {
-        self.icon = icon
+    init() {
         super.init(frame: .zero, device: SnowPipeline.shared?.device)
-        isPaused = true
-        layer?.isOpaque = false
         clearColor = MTLClearColorMake(0, 0, 0, 0)
-        preferredFramesPerSecond = icon ? 12 : 24
         setAccessibilityElement(false)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(updatePlayback),
             name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
@@ -104,40 +97,29 @@ final class SnowSurface: MTKView {
     required init(coder: NSCoder) { fatalError("Programmatic view") }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: nil)
-        if let window {
-            NotificationCenter.default.addObserver(self, selector: #selector(updatePlayback),
-                name: NSWindow.didChangeOcclusionStateNotification, object: window)
-        }
-        updatePlayback()
-    }
+    override func visibilityChanged() { updatePlayback() }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         updatePlayback()
     }
 
-    @objc private func updatePlayback() {
+    @objc fileprivate func updatePlayback() {
         guard Thread.isMainThread else { DispatchQueue.main.async { [weak self] in self?.updatePlayback() }; return }
         dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let info = ProcessInfo.processInfo
-        // Menu extras are composited by WindowServer. Their backing windows can
-        // remain occluded while the system is displaying the button.
-        let visible = window != nil && (icon || window?.occlusionState.contains(.visible) == true)
-        let animate = visible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let animate = surfaceVisible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             && !info.isLowPowerModeEnabled && info.thermalState.rawValue < 2
         isPaused = !animate
         enableSetNeedsDisplay = !animate
-        if !animate && visible { needsDisplay = true }
+        if !animate && surfaceVisible { needsDisplay = true }
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard window != nil, bounds.width > 0, bounds.height > 0, let pipeline = SnowPipeline.shared,
+        guard surfaceVisible, bounds.width > 0, bounds.height > 0, let pipeline = SnowPipeline.shared,
               let pass = currentRenderPassDescriptor, let drawable = currentDrawable,
               let buffer = pipeline.queue.makeCommandBuffer(), let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { return }
-        let count = icon ? 6 : min(800, max(18, Int(bounds.width * bounds.height / 2200)))
+        let count = min(800, max(18, Int(bounds.width * bounds.height / 2200)))
         var args = SIMD4<Float>(Float(bounds.width), Float(bounds.height), Float(CACurrentMediaTime() - start), dark ? 1 : 0)
         encoder.setRenderPipelineState(pipeline.state)
         encoder.setVertexBytes(&args, length: MemoryLayout.size(ofValue: args), index: 0)
@@ -149,7 +131,7 @@ final class SnowSurface: MTKView {
 }
 
 private struct SnowOverlay: NSViewRepresentable {
-    func makeNSView(context: Context) -> SnowSurface { SnowSurface(icon: false) }
+    func makeNSView(context: Context) -> SnowSurface { SnowSurface() }
     func updateNSView(_ view: SnowSurface, context: Context) {}
     static func dismantleNSView(_ view: SnowSurface, coordinator: ()) { view.isPaused = true }
 }

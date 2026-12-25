@@ -4,10 +4,10 @@ import DarkbloomKit
 struct ProviderSummary: View {
     @ObservedObject var model: AppModel
     var small: Bool
-    private var health: ProviderHealth { model.health }
     private var s: ProviderSnapshot { model.snapshot }
 
     var body: some View {
+        let health = model.health
         let fresh = s.running && s.state.fresh && s.state.pidMatches && health.kind != .unreachable
         VStack(alignment: .leading, spacing: small ? 14 : 18) {
             HStack(spacing: 12) {

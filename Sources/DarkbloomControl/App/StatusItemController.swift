@@ -13,8 +13,8 @@ final class StatusItemController: NSObject {
     private let openDetails: (DetailsSection) -> Void
     private var cancellables = Set<AnyCancellable>()
     private var lastRendered: (kind: ProviderHealth.Kind, tone: Tone, style: Brand.MarkStyle)?
+    private var refreshPending = false
     private var lastTitle: String?
-    private var snow: SnowSurface?
 
     init(model: AppModel, togglePopover: @escaping () -> Void, showPopover: @escaping () -> Void,
          openDetails: @escaping (DetailsSection) -> Void) {
@@ -29,13 +29,24 @@ final class StatusItemController: NSObject {
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
             button.imagePosition = .imageLeading
         }
-        model.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refresh() }.store(in: &cancellables)
-        model.telemetry.$gpu.map(\.utilization).removeDuplicates().receive(on: DispatchQueue.main)
+        // Subscribe only to state displayed by the status item. Editing a schedule
+        // or moving the estimator slider must not recompute a 24-hour estimate.
+        [model.provider.objectWillChange, model.preferences.objectWillChange]
+            .forEach { publisher in
+                publisher.sink { [weak self] _ in self?.scheduleRefresh() }.store(in: &cancellables)
+            }
+        model.operations.$current.dropFirst().sink { [weak self] _ in
+            self?.scheduleRefresh()
+        }.store(in: &cancellables)
+        model.earnings.objectWillChange.sink { [weak self] _ in
+            if self?.model.preferences.menuBarDisplay == .iconAndEstimate { self?.scheduleRefresh() }
+        }.store(in: &cancellables)
+        model.telemetry.$gpu.map(\.utilization).removeDuplicates().dropFirst()
             .sink { [weak self] _ in
-                if self?.model.preferences.menuBarDisplay == .iconAndGPU { self?.refresh() }
+                if self?.model.preferences.menuBarDisplay == .iconAndGPU { self?.scheduleRefresh() }
             }.store(in: &cancellables)
-        model.wallet.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in
-            if self?.model.preferences.menuBarDisplay == .iconAndWallet { self?.refresh() }
+        model.wallet.objectWillChange.sink { [weak self] _ in
+            if self?.model.preferences.menuBarDisplay == .iconAndWallet { self?.scheduleRefresh() }
         }.store(in: &cancellables)
         // Deliberately no effectiveAppearance observer: the image's drawing handler resolves
         // its colours at draw time, so light/dark follow automatically. An observer that
@@ -45,21 +56,20 @@ final class StatusItemController: NSObject {
 
     var button: NSStatusBarButton? { statusItem.button }
 
+    /// A status read changes several properties synchronously. Read the settled
+    /// values just once after the current main-thread turn.
+    private func scheduleRefresh() {
+        guard !refreshPending else { return }
+        refreshPending = true
+        DispatchQueue.main.async { [weak self] in
+            self?.refreshPending = false
+            self?.refresh()
+        }
+    }
+
     /// Re-renders only when something visible changed.
     func refresh() {
         guard let button = statusItem.button else { return }
-        if model.preferences.christmasSnow {
-            if snow == nil, SnowSurface.supported {
-                let surface = SnowSurface(icon: true)
-                surface.frame = button.bounds
-                surface.autoresizingMask = [.width, .height]
-                button.addSubview(surface)
-                snow = surface
-            }
-        } else if let snow {
-            snow.removeFromSuperview()
-            self.snow = nil
-        }
         let health = model.health
         let style = model.preferences.menuBarIcon
         if lastRendered?.kind != health.kind || lastRendered?.tone != health.tone || lastRendered?.style != style {
@@ -92,9 +102,11 @@ final class StatusItemController: NSObject {
         }
         let title = value.isEmpty ? "" : " " + value
         if title != lastTitle {
+            if lastTitle?.isEmpty != title.isEmpty {
+                statusItem.length = title.isEmpty ? NSStatusItem.variableLength : 98
+                button.alignment = title.isEmpty ? .center : .left
+            }
             lastTitle = title
-            statusItem.length = title.isEmpty ? NSStatusItem.variableLength : 98
-            button.alignment = title.isEmpty ? .center : .left
             button.attributedTitle = NSAttributedString(string: title, attributes: [
                 .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)])
         }

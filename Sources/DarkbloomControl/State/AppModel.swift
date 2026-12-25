@@ -36,10 +36,14 @@ final class AppModel: ObservableObject {
     @Published var requestedSection: DetailsSection?
     /// The inline page showing in the popover; nil is the home screen. Lives here (not in the view)
     /// because the popover's hosting controller is created once and would otherwise reopen on the last page.
-    @Published var popoverPage: DetailsSection?
+    @Published var popoverPage: DetailsSection? {
+        didSet { if oldValue != popoverPage { updateTelemetry() } }
+    }
     /// Opens the control window (set by the app shell). Inline pages use it for "Continue in window".
     var openWindow: ((DetailsSection) -> Void)?
-    var lastWindowSection: DetailsSection = .overview
+    var lastWindowSection: DetailsSection = .overview {
+        didSet { if oldValue != lastWindowSection { updateTelemetry() } }
+    }
     /// Set by `open(_:)`; the page that owns the anchor scrolls to it, then clears this.
     @Published var pendingAnchor: DetailsAnchor?
 
@@ -106,7 +110,11 @@ final class AppModel: ObservableObject {
          earnings.objectWillChange, maintenance.objectWillChange, setup.objectWillChange, estimator.objectWillChange, preferences.objectWillChange,
          schedule.objectWillChange]
             .forEach { publisher in publisher.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables) }
-        objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.healthMayHaveChanged() }.store(in: &cancellables)
+        // One health evaluation per batch of provider/operation changes. Navigation,
+        // slider changes, and pricing updates don't change the provider's health.
+        provider.objectWillChange.merge(with: operations.objectWillChange)
+            .sink { [weak self] _ in self?.scheduleHealthCheck() }
+            .store(in: &cancellables)
     }
 
     // MARK: Demo
@@ -210,8 +218,13 @@ final class AppModel: ObservableObject {
     }
 
     private func updateTelemetry(mode: Preferences.MenuBarDisplay? = nil) {
-        telemetry.setVisible(visibleSurfaces.contains(.popover) || (detailsVisible && !detailsOccluded),
-                             menuBarGPU: (mode ?? preferences.menuBarDisplay) == .iconAndGPU)
+        let popover = visibleSurfaces.contains(.popover)
+        let details = detailsVisible && !detailsOccluded
+        provider.pollInterval = popover || details ? 10 : 20
+        // Only the home and Overview pages display the GPU reading.
+        let showGPU = (popover && (popoverPage == nil || popoverPage == .overview)) ||
+            (details && lastWindowSection == .overview)
+        telemetry.setVisible(showGPU, menuBarGPU: (mode ?? preferences.menuBarDisplay) == .iconAndGPU)
     }
 
     private var walletTimer: AnyCancellable?
@@ -229,8 +242,6 @@ final class AppModel: ObservableObject {
         if visible { visibleSurfaces.insert(surface) } else { visibleSurfaces.remove(surface) }
         updateTelemetry()
         if visible { wallet.refreshIfNeeded() }
-        // Stay fast while *either* surface is open (closing the popover must not slow Details).
-        provider.pollInterval = visibleSurfaces.isEmpty ? 20 : 10
         guard visible, wasHidden || surface == .details else { return }
         Task {
             await provider.refresh()
@@ -335,6 +346,17 @@ final class AppModel: ObservableObject {
     }
 
     // MARK: Notifications
+
+    private var healthCheckPending = false
+
+    private func scheduleHealthCheck() {
+        guard !healthCheckPending else { return }
+        healthCheckPending = true
+        DispatchQueue.main.async { [weak self] in
+            self?.healthCheckPending = false
+            self?.healthMayHaveChanged()
+        }
+    }
 
     private func healthMayHaveChanged() {
         let now = health

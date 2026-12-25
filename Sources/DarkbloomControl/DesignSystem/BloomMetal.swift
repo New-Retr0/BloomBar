@@ -75,14 +75,15 @@ private final class BloomPipeline {
     fragment float4 bloom(float4 xy [[position]], constant float4& u [[buffer(0)]]) {
         float2 p = (2.0*xy.xy - u.xy) / min(u.x, u.y);
         if (u.w <= 0.0) return float4(0);
+        float d = abs(length(p) - 0.897);
+        float aa = 1.5 / min(u.x,u.y);
+        if (d >= 0.088 + aa) return float4(0);
         float angle = fract(atan2(p.y,p.x) / 6.2831853 + 0.25);
         float end = u.w * 6.2831853;
-        float d = abs(length(p) - 0.897);
         if (angle > u.w) {
             float2 tip = 0.897 * float2(sin(end), -cos(end));
             d = min(distance(p,tip), distance(p,float2(0,-0.897)));
         }
-        float aa = 1.5 / min(u.x,u.y);
         float alpha = 1.0 - smoothstep(0.088-aa,0.088+aa,d);
         float3 blue = float3(0.025,0.47,0.99);
         float3 sky = float3(0.12,0.74,0.99);
@@ -93,40 +94,47 @@ private final class BloomPipeline {
     """
 }
 
-private final class BloomSurface: MTKView {
+private final class BloomSurface: AdaptiveMetalView {
     private var target: Float = 0
     private var origin: Float = 0
     private var displayed: Float = 0
     private var started: CFTimeInterval = 0
 
     func update(_ load: Float, animate: Bool) {
-        guard target != load || !animate else { return }
-        origin = animate ? displayed : load
+        guard target != load || (!animate && !isPaused) else { return }
+        origin = animate && surfaceVisible ? displayed : load
         target = load
-        started = CACurrentMediaTime()
-        isPaused = true
-        enableSetNeedsDisplay = origin == target
-        if enableSetNeedsDisplay {
-            needsDisplay = true
+        guard surfaceVisible else { return }
+        if origin == target {
+            showTarget()
         } else {
+            started = CACurrentMediaTime()
+            enableSetNeedsDisplay = false
             isPaused = false
         }
     }
 
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        if window == nil { isPaused = true }
-        else { update(target, animate: false) }
+    private func showTarget() {
+        origin = target
+        displayed = target
+        isPaused = true
+        enableSetNeedsDisplay = true
+        needsDisplay = true
+    }
+
+    override func visibilityChanged() {
+        if surfaceVisible { showTarget() }
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        guard surfaceVisible else { return }
         let phase = min(1, Float(CACurrentMediaTime() - started) / 0.36)
         displayed = origin + (target - origin) * phase * phase * (3 - 2 * phase)
-        if phase >= 1 || origin == target || window == nil {
+        if phase >= 1 || origin == target {
             isPaused = true
             enableSetNeedsDisplay = true
         }
-        guard window != nil, let drawable = currentDrawable else { return }
+        guard let drawable = currentDrawable else { return }
         _ = BloomPipeline.shared?.draw(to: drawable.texture, time: origin == target ? 0 : phase,
                                        load: displayed, drawable: drawable)
     }
@@ -136,11 +144,7 @@ private struct BloomRenderer: NSViewRepresentable {
     let load: Float
     let moving: Bool
     func makeNSView(context: Context) -> BloomSurface {
-        let view = BloomSurface(frame: .zero, device: BloomPipeline.shared?.device)
-        view.layer?.isOpaque = false
-        view.preferredFramesPerSecond = 30
-        view.isPaused = true
-        return view
+        BloomSurface(frame: .zero, device: BloomPipeline.shared?.device)
     }
     func updateNSView(_ view: BloomSurface, context: Context) {
         view.update(load, animate: moving)

@@ -18,14 +18,17 @@ final class ProviderStore: ObservableObject {
     /// Called after each successful status read (earnings, metrics, notifications).
     var onSnapshot: ((ProviderSnapshot) -> Void)?
     /// Seconds between polls; the app lowers this while its UI is visible.
-    var pollInterval: TimeInterval = 20
+    var pollInterval: TimeInterval = 20 {
+        didSet { if pollInterval != oldValue { schedulePoll() } }
+    }
 
     private let service: ProviderService
     private let detectFacts: () -> SetupFacts
     private var consecutiveFailures = 0
     private var inFlight = false
     private var pollTask: Task<Void, Never>?
-    private var lastPoll = Date.distantPast
+    private var polling = false
+    private var lastPoll: ContinuousClock.Instant?
     static let failureThreshold = 3
 
     init(service: ProviderService, paths: AppPaths, facts: (() -> SetupFacts)? = nil) {
@@ -38,23 +41,41 @@ final class ProviderStore: ObservableObject {
     deinit { pollTask?.cancel() }
 
     func startPolling() {
-        guard pollTask == nil, reachability != .missing else { return }
+        guard !polling, reachability != .missing else { return }
+        polling = true
+        schedulePoll()
+    }
+
+    func stopPolling() {
+        polling = false
+        pollTask?.cancel()
+        pollTask = nil
+    }
+
+    // Sleep to the next deadline instead of waking every second to check the time.
+    // Only a pending sleep is cancellable. Changing cadence never cancels a status read.
+    private func schedulePoll() {
+        guard polling, !inFlight else { return }
+        pollTask?.cancel()
+        let deadline = lastPoll.map { max(.now + .seconds(1), $0 + .seconds(pollInterval)) } ?? .now
         pollTask = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let self else { return }
-                if Date().timeIntervalSince(self.lastPoll) >= self.pollInterval { await self.refresh() }
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-            }
+            try? await Task.sleep(until: deadline, tolerance: .milliseconds(250), clock: .continuous)
+            guard !Task.isCancelled else { return }
+            self?.pollTask = nil
+            await self?.refresh()
         }
     }
 
-    func stopPolling() { pollTask?.cancel(); pollTask = nil }
-
     func refresh() async {
         guard !inFlight, reachability != .missing else { return }
+        pollTask?.cancel()
+        pollTask = nil
         inFlight = true
-        lastPoll = Date()
-        defer { inFlight = false }
+        lastPoll = .now
+        defer {
+            inFlight = false
+            schedulePoll()
+        }
         do {
             apply(try await service.status())
         } catch {
@@ -63,7 +84,7 @@ final class ProviderStore: ObservableObject {
             // With no good read yet there is nothing to fall back on; otherwise wait
             // for a run of misses so one slow poll doesn't flicker the menu bar.
             if lastSuccessfulRead == nil || consecutiveFailures >= Self.failureThreshold {
-                reachability = .failing(message)
+                if reachability != .failing(message) { reachability = .failing(message) }
             }
         }
     }
@@ -71,10 +92,11 @@ final class ProviderStore: ObservableObject {
     /// Accepts a fresh snapshot from a poll or from a mutating command.
     func apply(_ value: ProviderSnapshot) {
         consecutiveFailures = 0
-        reachability = .ok
+        if reachability != .ok { reachability = .ok }
         lastSuccessfulRead = Date()
-        snapshot = value
-        attestation = .fromStatus(value, previous: attestation)
+        if snapshot != value { snapshot = value }
+        let next = AttestationSnapshot.fromStatus(value, previous: attestation)
+        if attestation != next { attestation = next }
         if !value.running { refreshSetup() }
         onSnapshot?(value)
     }
@@ -84,12 +106,14 @@ final class ProviderStore: ObservableObject {
         merged.coordinator = attestation.coordinator == .verified ? .verified : value.coordinator
         // The live poll is authoritative for App Attest; a refresh only adds its timestamp and detail.
         if attestation.appAttest != .unknown { merged.appAttest = attestation.appAttest }
-        attestation = merged
+        if attestation != merged { attestation = merged }
     }
 
     /// Re-reads what's installed (cheap file checks) and the issues that follow from it.
     func refreshSetup() {
-        facts = detectFacts()
-        setupIssues = SetupPreflight.issues(facts: facts)
+        let detected = detectFacts()
+        if facts != detected { facts = detected }
+        let issues = SetupPreflight.issues(facts: detected)
+        if setupIssues != issues { setupIssues = issues }
     }
 }

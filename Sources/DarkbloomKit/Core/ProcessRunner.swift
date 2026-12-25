@@ -89,12 +89,13 @@ public final class ProcessRunner: @unchecked Sendable {
         private var pending = ""
         init(limit: Int) { self.limit = max(1, limit) }
 
-        func append(_ chunk: Data, onLine: (@Sendable (String) -> Void)?) {
+        func append(_ chunk: ArraySlice<UInt8>, onLine: (@Sendable (String) -> Void)?) {
             if data.count < limit {
                 let room = limit - data.count
-                if chunk.count <= room { data.append(chunk) } else { data.append(chunk.prefix(room)); truncated = true }
+                data.append(contentsOf: chunk.prefix(room))
+                if chunk.count > room { truncated = true }
             } else { truncated = true }
-            guard let onLine, let text = String(data: chunk, encoding: .utf8) else { return }
+            guard let onLine, let text = String(bytes: chunk, encoding: .utf8) else { return }
             pending += text
             var parts = pending.components(separatedBy: "\n")
             pending = parts.removeLast()
@@ -162,11 +163,13 @@ public final class ProcessRunner: @unchecked Sendable {
 
         let output = Output(limit: maxOutputBytes)
         var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        var reachedEOF = false
         func drain() {
-            while true {
+            while !reachedEOF {
                 let count = read(readFD, &buffer, buffer.count)
-                if count <= 0 { break }
-                output.append(Data(buffer[0..<count]), onLine: onLine)
+                if count == 0 { reachedEOF = true }
+                guard count > 0 else { break }
+                output.append(buffer[..<count], onLine: onLine)
             }
         }
 
@@ -176,9 +179,16 @@ public final class ProcessRunner: @unchecked Sendable {
         let deadline = Date().addingTimeInterval(timeout)
         var pollFD = pollfd(fd: readFD, events: Int16(POLLIN), revents: 0)
         var cancelEscalation: Date?
+        var eofDelay: TimeInterval = 0.001
         while !exited {
-            poll(&pollFD, 1, 40)
-            drain()
+            if reachedEOF {
+                // POLLHUP remains readable forever. A child can close both streams long
+                // before it exits, so back off instead of spinning while still enforcing deadlines.
+                Thread.sleep(forTimeInterval: eofDelay)
+                eofDelay = min(0.04, eofDelay * 2)
+            } else if poll(&pollFD, 1, 40) > 0 {
+                drain()
+            }
             if waitpid(pid, &status, WNOHANG) == pid { exited = true; break }
             // Cancel sends SIGTERM (from the token); anything that ignores it gets SIGKILL.
             if cancel.isCancelled {

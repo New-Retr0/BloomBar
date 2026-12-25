@@ -68,6 +68,15 @@ final class AvailabilityScheduleTests: XCTestCase {
         XCTAssertNil(schedule(ScheduleWindow(days: Set(ScheduleDay.allCases), startMinutes: 0, endMinutes: 0)).nextTransition(after: at(25, 12), calendar: calendar))
     }
 
+    func testOverlappingWindowsAcrossTheWeeklyBoundary() throws {
+        let s = schedule(ScheduleWindow(days: [.sun], startMinutes: 22 * 60, endMinutes: 90),
+                         ScheduleWindow(days: [.mon], startMinutes: 60, endMinutes: 135))
+        XCTAssertEqual(s.hoursPerWeek, 4.25, accuracy: 1e-9)
+        let closing = try XCTUnwrap(s.nextTransition(after: at(29, 23), calendar: calendar))
+        XCTAssertFalse(closing.opens)
+        XCTAssertEqual(closing.at, at(30, 2, 15))
+    }
+
     func testTheControllersJSONRoundTripsAndABadTimeIsRefused() throws {
         let json = #"{"enabled":true,"windows":[{"days":["mon","tue","wed","thu","fri"],"start":"22:00","end":"08:00"}]}"#
         let decoded = try JSONDecoder().decode(AvailabilitySchedule.self, from: Data(json.utf8))
